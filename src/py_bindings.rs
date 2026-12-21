@@ -436,7 +436,8 @@ impl PyServer {
                 )
             }
             SamplerConfig::Uniform { sort_indices, seed } => {
-                let headroom = resolve_headroom(write_headroom, chunk_size, batch_size, ratio_spi)?;
+                let headroom =
+                    resolve_headroom(capacity, write_headroom, chunk_size, batch_size, ratio_spi)?;
                 let sampler = Uniform::new(
                     slot_bytes,
                     batch_size,
@@ -466,7 +467,8 @@ impl PyServer {
                 sort_indices,
                 seed,
             } => {
-                let headroom = resolve_headroom(write_headroom, chunk_size, batch_size, ratio_spi)?;
+                let headroom =
+                    resolve_headroom(capacity, write_headroom, chunk_size, batch_size, ratio_spi)?;
                 let sampler = Prioritised::new(
                     slot_bytes,
                     batch_size,
@@ -639,13 +641,14 @@ impl PyServer {
 }
 
 fn resolve_headroom(
+    capacity: usize,
     write_headroom: Option<i64>,
     chunk_size: usize,
     batch_size: usize,
     ratio_spi: Option<f64>,
 ) -> PyResult<usize> {
-    match write_headroom {
-        Some(wh) if wh <= 0 => Err(PyValueError::new_err("write_headroom must be > 0")),
+    let headroom = match write_headroom {
+        Some(wh) if wh <= 0 => return Err(PyValueError::new_err("write_headroom must be > 0")),
         Some(wh) => {
             let wh = wh as usize;
             if !wh.is_multiple_of(chunk_size) {
@@ -653,14 +656,18 @@ fn resolve_headroom(
                     "write_headroom ({wh}) must be a multiple of chunk_size ({chunk_size})"
                 )));
             }
-            Ok(wh)
+            wh
         }
         None => match ratio_spi {
             Some(spi) => default_headroom_for_ratio(chunk_size, batch_size, spi)
-                .ok_or_else(|| PyValueError::new_err("computed write_headroom overflow")),
-            None => Ok(default_uniform_headroom(chunk_size, batch_size)),
+                .ok_or_else(|| PyValueError::new_err("computed write_headroom overflow"))?,
+            None => default_uniform_headroom(chunk_size, batch_size),
         },
+    };
+    if capacity.checked_add(headroom).is_none() {
+        return Err(PyValueError::new_err("capacity + write_headroom overflow"));
     }
+    Ok(headroom)
 }
 
 fn validate_min_size(

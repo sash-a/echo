@@ -48,9 +48,11 @@ impl PingPongStaging {
 
         let mut arrays = Vec::with_capacity(self.slot_bytes.len());
         for (a, &bytes) in self.slot_bytes.iter().enumerate() {
+            // SAFETY: only the single consumer thread calls `gather`, so `bank[a]` is uniquely borrowed.
             let dst_vec = unsafe { &mut *bank[a].get() };
             let dst_ptr = dst_vec.as_mut_ptr();
             for (i, &slot) in slots.iter().enumerate() {
+                // SAFETY: committed `slots` are disjoint from writers and `dst_vec` has `batch_size * bytes` capacity.
                 unsafe {
                     let src_ptr = ring.slot_ref(slot, a).as_ptr();
                     std::ptr::copy_nonoverlapping(src_ptr, dst_ptr.add(i * bytes), bytes);
@@ -63,6 +65,7 @@ impl PingPongStaging {
 
     /// Page-lock all `2 * num_arrays` staging buffers with all-or-nothing rollback.
     pub fn pin_with(&mut self, api: CudaApi) -> Result<(), PinError> {
+        // SAFETY: regions are owned, never reallocated, and unregistered by `Drop`.
         unsafe { host_pinning::pin_all(&api, &self.regions())? };
         self.pinned_with = Some(api);
         Ok(())
@@ -73,6 +76,7 @@ impl PingPongStaging {
             .iter()
             .flat_map(|bank| bank.iter())
             .map(|cell| {
+                // SAFETY: called only from `&mut self` (`pin_with`/`Drop`), so no concurrent mutation exists.
                 let buf = unsafe { &*cell.get() };
                 Region {
                     ptr: buf.as_ptr() as *mut u8,

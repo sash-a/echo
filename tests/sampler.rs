@@ -105,7 +105,7 @@ fn test_fifo_ready_sample_release_and_wrap() {
 
     assert_eq!(fifo.chunk_size(), 3);
     assert_eq!(fifo.headroom(), 0);
-    assert!(!fifo.has_priorities());
+    assert!(!Fifo::HAS_PRIORITIES);
     assert!(!fifo.is_ready(&claimed, &committed));
     assert_eq!(fifo.live_size(&claimed, &committed), 0);
     assert!(!fifo.release_previous(&claimed));
@@ -379,7 +379,7 @@ fn test_prioritised_proportions_metadata_determinism_and_sort_indices() {
     let alpha = 0.7;
     let prios: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 1.0, 1.0, 1.0, 1.0];
     let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, false, Some(42));
-    assert!(p.has_priorities());
+    assert!(Prioritised::HAS_PRIORITIES);
     assert!(Fifo::new(batch_size)
         .update_priorities(vec![0], vec![1.0])
         .is_err());
