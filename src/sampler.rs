@@ -331,11 +331,45 @@ fn priority_to_weight(priority: f64, alpha: f64) -> f64 {
     } else {
         let w = priority.powf(alpha);
         if w.is_finite() {
-            w
+            w.min(MAX_SAFE_WEIGHT)
         } else {
             MAX_SAFE_WEIGHT
         }
     }
+}
+
+struct Drawn {
+    slot: usize,
+    key: u64,
+    weight: f64,
+    priority: f64,
+}
+
+fn finite_total(tree: &mut SumTree) -> f64 {
+    let total = tree.total();
+    if total.is_finite() && total >= 0.0 {
+        total
+    } else {
+        tree.rebuild();
+        tree.total()
+    }
+}
+
+fn draw_weighted_slot(tree: &mut SumTree, rng: &mut SmallRng) -> Option<usize> {
+    let cur_total = finite_total(tree);
+    if !cur_total.is_finite() || cur_total <= 0.0 {
+        return None;
+    }
+    let target = rng.random_range(0.0..cur_total);
+    if let Some(slot) = tree.sample_prefix(target) {
+        return Some(slot);
+    }
+    tree.rebuild();
+    let retry_total = tree.total();
+    if !retry_total.is_finite() || retry_total <= 0.0 {
+        return None;
+    }
+    tree.sample_prefix(rng.random_range(0.0..retry_total))
 }
 
 struct PrioritisedState {
@@ -574,55 +608,33 @@ impl Sampler for Prioritised {
         let st = unsafe { &mut *self.state.get() };
         self.sync_tree(st, safe_start, h);
 
-        let mut initial_total = st.tree.total();
-        if !initial_total.is_finite() || initial_total < 0.0 {
-            st.tree.rebuild();
-            initial_total = st.tree.total();
-        }
+        let initial_total = finite_total(&mut st.tree);
 
-        let mut drawn: Vec<(usize, u64, f64, f64)> = Vec::with_capacity(self.batch_size);
+        let mut drawn: Vec<Drawn> = Vec::with_capacity(self.batch_size);
         while drawn.len() < self.batch_size {
-            let mut cur_total = st.tree.total();
-            if !cur_total.is_finite() || cur_total < 0.0 {
-                st.tree.rebuild();
-                cur_total = st.tree.total();
-            }
-            if !cur_total.is_finite() || cur_total <= 0.0 {
+            let Some(slot) = draw_weighted_slot(&mut st.tree, &mut st.rng) else {
                 break;
-            }
-            let target = st.rng.random_range(0.0..cur_total);
-            let slot = match st.tree.sample_prefix(target) {
-                Some(s) => s,
-                None => {
-                    st.tree.rebuild();
-                    let retry_total = st.tree.total();
-                    if !retry_total.is_finite() || retry_total <= 0.0 {
-                        break;
-                    }
-                    let retry_target = st.rng.random_range(0.0..retry_total);
-                    match st.tree.sample_prefix(retry_target) {
-                        Some(s) => s,
-                        None => break,
-                    }
-                }
             };
-            let key = st.slot_keys[slot];
-            let orig_weight = st.slot_weights[slot];
-            let orig_priority = st.slot_priorities[slot];
+            let item = Drawn {
+                slot,
+                key: st.slot_keys[slot],
+                weight: st.slot_weights[slot],
+                priority: st.slot_priorities[slot],
+            };
             st.tree.set(slot, 0.0);
-            drawn.push((slot, key, orig_weight, orig_priority));
+            drawn.push(item);
         }
 
-        for &(slot, _, orig_weight, _) in &drawn {
-            st.tree.set(slot, orig_weight);
+        for item in &drawn {
+            st.tree.set(item.slot, item.weight);
         }
 
         // Fill any shortfall uniformly without replacement across unselected live slots.
         let remaining = self.batch_size - drawn.len();
         if remaining > 0 {
             let mut selected = vec![false; live];
-            for &(_, key, _, _) in &drawn {
-                selected[(key as usize) - safe_start] = true;
+            for item in &drawn {
+                selected[(item.key as usize) - safe_start] = true;
             }
             let unselected: Vec<usize> = (0..live).filter(|&offset| !selected[offset]).collect();
             debug_assert!(unselected.len() >= remaining);
@@ -630,17 +642,17 @@ impl Sampler for Prioritised {
             for ci in chosen {
                 let pos = safe_start + unselected[ci];
                 let slot = pos % self.ring_capacity;
-                drawn.push((
+                drawn.push(Drawn {
                     slot,
-                    st.slot_keys[slot],
-                    st.slot_weights[slot],
-                    st.slot_priorities[slot],
-                ));
+                    key: st.slot_keys[slot],
+                    weight: st.slot_weights[slot],
+                    priority: st.slot_priorities[slot],
+                });
             }
         }
 
         if self.sort_indices {
-            drawn.sort_unstable_by_key(|entry| entry.1);
+            drawn.sort_unstable_by_key(|item| item.key);
         }
 
         let use_base_prob = initial_total > 0.0 && initial_total.is_finite();
@@ -649,15 +661,15 @@ impl Sampler for Prioritised {
         let mut keys = Vec::with_capacity(self.batch_size);
         let mut probabilities = Vec::with_capacity(self.batch_size);
         let mut priorities = Vec::with_capacity(self.batch_size);
-        for (slot, key, orig_weight, orig_priority) in drawn {
-            slots.push(slot);
-            keys.push(key);
+        for item in drawn {
+            slots.push(item.slot);
+            keys.push(item.key);
             probabilities.push(if use_base_prob {
-                orig_weight / initial_total
+                item.weight / initial_total
             } else {
                 uniform_prob
             });
-            priorities.push(orig_priority);
+            priorities.push(item.priority);
         }
 
         let arrays = self.staging.gather(ring, &slots);

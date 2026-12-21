@@ -522,9 +522,8 @@ fn test_prioritised_update_drained_before_new_default_and_ignores_stale_keys() {
     let (v0, _) = p.sample(&ring, &claimed, &committed);
     assert!(v0.priorities.unwrap().iter().all(|&x| (x - 1.0).abs() < 1e-12));
 
-    // Queue update raising key 2 to 9.0, AND commit new items 8..10 with priority=None.
-    // Because updates drain BEFORE ingestion, items 8 and 9 must inherit max_priority = 9.0!
-    // Evicted keys 0 and 1 (after safe_start advances to 2) must be silently ignored.
+    // Queue updates before committing 8..10 so they inherit 9.0, not 1.0.
+    // Evicted keys 0 and 1 must be silently ignored (not raise max_priority to 99.0).
     p.update_priorities(vec![0, 1, 2], vec![99.0, 99.0, 9.0]).unwrap();
     for pos in 8..10 {
         write_u32_slot(&ring, pos % ring_cap, pos as u32);
@@ -558,4 +557,31 @@ fn test_prioritised_update_drained_before_new_default_and_ignores_stale_keys() {
     assert!(p.update_priorities(vec![2], vec![-0.1]).is_err());
     assert!(p.update_priorities(vec![2], vec![f64::NAN]).is_err());
     assert!(p.update_priorities(vec![2], vec![f64::INFINITY]).is_err());
+}
+
+#[test]
+fn test_prioritised_extreme_priorities_clamp_and_stay_finite() {
+    let capacity = 4;
+    let batch_size = 2;
+    let chunk_size = 2;
+    let headroom = 2;
+    let ring_cap = capacity + headroom;
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+
+    let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, 1.0, false, Some(1));
+    let prios = [1e308, 1e308, 1.0, 1.0];
+    for (pos, &pr) in prios.iter().enumerate() {
+        write_u32_slot(&ring, pos % ring_cap, pos as u32);
+        p.write_initial_priority(pos % ring_cap, Some(pr));
+    }
+    committed.commit(0, 2);
+    committed.commit(2, 2);
+
+    let (view, _) = p.sample(&ring, &claimed, &committed);
+    let keys = view.keys.unwrap();
+    let probs = view.probabilities.unwrap();
+    assert!(keys.contains(&0) && keys.contains(&1));
+    assert!(probs.iter().all(|&prob| prob.is_finite() && (prob - 0.5).abs() < 1e-12));
 }

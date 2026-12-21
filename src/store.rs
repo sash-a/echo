@@ -654,7 +654,6 @@ pub trait StoreOps: Send + Sync {
     fn size(&self) -> usize;
     fn has_priorities(&self) -> bool;
     fn sample(&self) -> Option<ConsumerView>;
-    fn submit_sync(&self, arrays: &[&[u8]]);
     fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>);
     fn update_priorities(
         &self,
@@ -675,10 +674,6 @@ impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
 
     fn sample(&self) -> Option<ConsumerView> {
         Store::sample(self)
-    }
-
-    fn submit_sync(&self, arrays: &[&[u8]]) {
-        Store::insert_sync(self, arrays);
     }
 
     fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
