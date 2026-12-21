@@ -67,7 +67,7 @@ peaks at about 800 MB resident.
 | `memcpy` | The raw ring writes alone: the floor under `insert_batch`. |
 | `insert_batch` | The drainer's insert path for one batch, plus the `sample` that releases it. |
 | `reservation` | `insert_batch` with 1-byte samples, in chunks of 1, 16 or 256: the per-reservation cost. |
-| `fifo_sampler` | `FifoSampler::commit_batch` and `select` on their own. |
+| `fifo_sampler` | `Committed::commit`, `Fifo::sample`, and `Fifo::release_previous` on their own. |
 | `sample` | The consumer's `Store::sample`, which scales with the number of arrays. |
 | `drain_round` | A full drainer round over 32 connections. |
 

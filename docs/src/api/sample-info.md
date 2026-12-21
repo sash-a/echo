@@ -1,8 +1,9 @@
 # SampleInfo
 
 `SampleInfo` is a frozen PyO3 class returned alongside every batch
-(`Sample.info`). It snapshots backpressure and throughput metrics at the
-moment the batch was emitted.
+(`Sample.info`). It snapshots backpressure metrics, throughput metrics, and
+(for `Uniform` / `Prioritised`) per-item replay metadata at the moment the
+batch was emitted.
 
 See [Reading metrics](../guides/metrics.md) for what each field means and
 how to interpret them.
@@ -15,13 +16,23 @@ All fields are read-only attributes on a `SampleInfo` instance.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `store_size` | `int` | Samples committed to the ring but not yet sampled by the consumer. |
+| `store_size` | `int` | Committed-but-unsampled count (`Fifo`) or live committed window size (`Uniform` / `Prioritised`). |
 | `active_connections` | `int` | Currently-open transport connections. |
 | `queue_depth_sum` | `int` | Sum of all per-connection SPSC depths at the start of the last drain round. |
 | `queue_depth_max` | `int` | Max single-queue depth observed in the last drain round, taken across all drainers. |
-| `push_blocked_count` | `int` | Times `SampleSender::push` hit a full SPSC queue. |
+| `push_blocked_count` | `int` | Times `SampleSender::push*` hit a full SPSC queue. |
 | `samples_inserted_total` | `int` | Samples moved by the drainer pool from SPSC to store. Does not include `submit()`. |
-| `notify_count` | `int` | Times the last-committer drainer woke the consumer (one per full batch). |
+| `notify_count` | `int` | Times a producer or drainer woke the consumer when `committed_head` advanced and sampling was ready. |
+
+### Replay metadata
+
+Populated on `Uniform` and `Prioritised`; all `None` on `Fifo`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `keys` | `np.ndarray[uint64] \| None` | Monotonic 1-D item `Key`s of shape `(batch_size,)` (`Uniform`, `Prioritised`). |
+| `probabilities` | `np.ndarray[float64] \| None` | 1-D sampling probabilities: `1.0 / live_size` (`Uniform`) or order-independent `weight / initial_total` (`Prioritised`, falling back to `1.0 / live_size` if total weight is zero). |
+| `priorities` | `np.ndarray[float64] \| None` | 1-D raw priorities of shape `(batch_size,)` (`Prioritised` only; `None` on `Uniform`). |
 
 ### Detailed build only
 
@@ -31,9 +42,9 @@ build these are zero-valued. The `HistSnapshot` fields expose
 
 | Field | Type | Meaning |
 |---|---|---|
-| `cas_success_total` | `int` | Successful CAS on the store's `write_cursor`. |
-| `cas_failure_total` | `int` | Failed CAS: two drainers raced for the same slot. |
-| `reservation_retries_total` | `int` | Retries inside `try_reserve_slots`. |
+| `cas_success_total` | `int` | Successful CAS on `Claimed::claimed`. |
+| `cas_failure_total` | `int` | Failed CAS: two drainers raced to claim slots. |
+| `reservation_retries_total` | `int` | Retries inside `Claimed::try_claim_with`. |
 | `drain_round` | `HistSnapshot` | Wall-clock per `drain_round` call that did work. |
 | `memcpy` | `HistSnapshot` | Time to memcpy all samples for one reservation. |
 | `queue_dwell` | `HistSnapshot` | Per-sample time from SPSC push to drainer pop. |

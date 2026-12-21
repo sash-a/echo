@@ -1,98 +1,153 @@
 # Store
 
-`src/store.rs` is the composition layer. It owns the pre-allocated
-[`PytreeRingBuf`](ring-buffer.md), a boxed [`Sampler`](selector.md), and a
-boxed `Remover`, and exposes the actual insertion strategy used by both
-the drainer pool and the direct `submit()` path. The path from SPSC pop
-to consumer wake lives here.
+`src/store.rs` coordinates the replay buffer. `Store<S: Sampler, L: RateLimiter>`
+owns the pre-allocated [`RingBuffer`](ring-buffer.md), the atomic
+[`Claimed`](#claimed-and-committed) and [`Committed`](#claimed-and-committed)
+structs, the [`Sampler`](sampler.md), the `RateLimiter`, and
+the sole consumer/producer park-wake primitives.
 
-## Cursors
+`Store` is monomorphised across the 3 `Sampler`s × 2 `RateLimiter`s (6
+combinations) so the hot path has no dynamic dispatch, and erased once behind
+`StoreOps` for `PyServer` and inside [`DrainerPool::new<S, L>`](ingress.md).
 
-Three cursors govern the ring:
+## Sizing & headroom
 
-| Cursor | Owner | Role |
+`Store::new` takes logical `capacity` and queries `sampler.chunk_size()` and
+`sampler.headroom()`:
+
+- `capacity` must be a multiple of `chunk_size`, `>= batch_size`, and
+  `>= 2 * chunk_size`.
+- `headroom` must be a multiple of `chunk_size` (`0` for `Fifo`).
+- The backing [`RingBuffer`](ring-buffer.md) is allocated with
+  `ring_capacity = capacity + headroom` slots (`R`).
+
+`RingBuffer` only knows `R`. The consumer-advanced `write_limit` starts at
+logical `capacity`.
+
+## `Claimed` and `Committed`
+
+Both structs use cache-padded atomics with interior mutability and are passed by
+shared reference (`&Claimed`, `&Committed`) to `Sampler` — never behind a mutex.
+
+| Struct / field | Owner | Role |
 |---|---|---|
-| `write_cursor` (atomic) | drainers (and `submit`) | Next absolute slot to reserve. Advanced by CAS. |
-| commit counters (atomic, in `FifoSampler`) | drainers | Per-batch-slot fill counter; wake when full. |
-| `read_cursor` (in `FifoRemover`) | the single consumer | Next absolute slot to read. |
+| `Claimed::claimed` | producers / drainers | Monotonic absolute cursor of the next `Slot` to claim (CAS). |
+| `Claimed::write_limit` | single consumer | Monotonic upper bound on claimable `Slot` positions. Starts at `capacity`. |
+| `Committed::chunk_committed[cid]` | producers / drainers | Monotonic non-reset per-chunk fill counter across ring laps. |
+| `Committed::committed_head` | producers / drainers | Contiguous prefix of completely committed `Chunk`s. |
 
-Cursors are absolute (`usize` that monotonically grows) and only modded
-into `[0, capacity)` when actually addressing the ring. That keeps wrap-
-around bookkeeping out of the comparisons.
+All positions are absolute (`usize` growing monotonically) and modded by `R`
+only when addressing physical `Slot`s.
 
-## The reserve-memcpy-commit dance
+### Unified lock-free `try_claim_with`
 
-`insert_batch` is the hot path for drainers. One round of the loop:
+Every `Sampler` shares one claim loop (`Claimed::try_claim_with`):
 
-1. **Reserve.** Call `try_reserve_slots(want)`. This does a single CAS on
-   `write_cursor` to claim up to `want` contiguous slots, capped at the
-   batch boundary so the reservation never spans two batch-slots. Returns
-   `(start, n)` on success.
-2. **Memcpy.** For each of the `n` slots, copy each array of the sample
-   straight into the ring slot. `slot_mut` returns a raw pointer; nothing
-   synchronises because the reservation guarantees disjoint access.
-3. **Commit.** Call `sampler.commit_batch(start, n)`, one `fetch_add(n)`
-   on the batch-slot counter. The drainer whose increment lands the
-   counter at `batch_size` wakes the consumer (see
-   [Selector](selector.md)).
+1. Load `claimed` (`Relaxed`) and `write_limit` (`Acquire`).
+2. If `claimed >= write_limit`, return `None`.
+3. Recompute `max_allowance = allowance_for(claimed)` on every CAS attempt so
+   concurrent drainers never overshoot a shared `RateLimiter` (always
+   `usize::MAX` when `L::IS_UNCONSTRAINED`).
+4. Cap `n = want.min(write_limit - claimed).min(in_chunk).min(max_allowance)`
+   where `in_chunk = chunk_size - (claimed % chunk_size)`.
+5. CAS `claimed -> claimed + n`. On failure, record `cas_failure` (detailed
+   build) and retry.
 
-If `try_reserve_slots` returns `None` (ring is full), the caller awaits on
-`space_available` (a `tokio::sync::Notify`) and tries again. The consumer
-wakes producers by calling `space_available.notify_waiters()` from
-`release_previous_batch`.
+Capping at the `Chunk` boundary means one reservation maps to exactly one
+`Chunk` counter and never straddles two chunks.
 
-## Why cap reservations at the batch boundary
+### Monotonic non-reset `chunk_committed` counters
 
-`try_reserve_slots` reserves `min(want, available, in_batch_remain)` slots.
-That last term is what keeps reservations from crossing a batch boundary.
+`Committed::commit(start_pos, n)` updates one chunk counter without ever
+resetting it to zero:
 
-The reason: commit is a `fetch_add(n)` on one batch-slot counter. A
-reservation that straddled two batches would require two `fetch_add`s and
-the wake detection (which drainer's commit brings the counter to
-`batch_size`) would become ambiguous. Two drainers could each commit
-half of a batch and neither would observe `counter == batch_size` for
-the half already finished by the other drainer. Capping at the boundary
-means one reservation, one batch-slot, one commit, unambiguous wake.
+```rust
+let chunk_idx = start_pos / self.chunk_size;
+let chunk_id = chunk_idx % num_chunks;
+let lap = chunk_idx / num_chunks;
+let target = (lap + 1) * self.chunk_size;
+let prev = self.chunk_committed[chunk_id].fetch_add(n, Ordering::SeqCst);
+if prev + n != target {
+    return None;
+}
+```
 
-The cost is that a drainer with `2*batch_size` samples queued might do
-two reservations instead of one. Each is still a single CAS, and the
-second one starts from `write + n` which is the next batch-slot's first
-position, so the CAS retries are bounded by genuine contention, not by
-this rule.
+Only the caller whose `fetch_add(n)` lands the counter at `(lap + 1) * chunk_size`
+loops to advance `committed_head` via CAS while subsequent chunks have also
+reached their own lap targets. `SeqCst` orders chunk completion with
+`committed_head` advancement across threads and publishes both payload bytes
+and optional `initial_priorities` written under claim. Because counters are
+never reset, there is no reset mutex and no ABA hazard across wrap-arounds.
 
-## Two insert paths
+## The claim-write-commit dance
 
-`insert_batch` (async) is the drainer path. It awaits on `space_available`
-when the ring is full.
+`insert_batch` / `insert_batch_with_priorities` (async, drainer pool) and
+`insert_sync` / `insert_sync_with_priority` (synchronous, in-process
+`submit()`) follow the same three steps:
 
-`insert_sync` is the in-process `submit()` path. It spins on a CAS retry
-loop without going through tokio. This is fine because in-process use is
-single-threaded by construction, so the ring is never full long enough
-for spinning to matter.
+1. **Claim.** Call `claimed.try_claim_with(...)` to get `(start, n)` within one
+   `Chunk`.
+2. **Write.** Copy each array slice into `ring.slot_mut(slot, j)`. When
+   `S::HAS_PRIORITIES`, also call `sampler.write_initial_priority(slot, p)`
+   while holding the uncommitted `Chunk` (zero extra atomics).
+3. **Commit.** Call `committed.commit(start, n)`. If `committed_head` advances
+   (`Some((old, new))`), call `maybe_notify_consumer()`.
 
-Both go through the same `write_slot` / `try_reserve_slots` CAS, so the
-correctness story is identical.
+When `try_claim_with` returns `None`:
 
-## Releasing slots
+- Async paths (`insert`, `insert_batch*`) call `wait_for_space()` and await
+  `space_available`.
+- Sync paths (`insert_sync*`) spin with `std::hint::spin_loop()` until space or
+  `RateLimiter` allowance opens, or `shutdown` is set.
 
-The consumer doesn't release slots when it reads; it releases the
-*previous* batch's slots on entry to the next `sample()` call. That's why
-`Store` carries `has_previous_batch: Cell<bool>`: it's how the consumer
-remembers there's a batch outstanding from last time.
+## Centralised park/wake & `WaiterGuard`
 
-This matters because the numpy views from `sample()` are still pointing
-into those slots until the *next* `sample()` is called; see
-[Zero-copy batches](../guides/zero-copy.md). Releasing eagerly would let a
-drainer overwrite a slot that the learner is still reading.
+`Store` owns the sole blocking primitives; `Sampler` and `RateLimiter` never
+lock or park:
 
-`release_previous_batch` calls `remover.remove(batch_size)`, which advances
-`read_cursor`. If the ring was full at the time of release, it also calls
-`space_available.notify_waiters()` to unpark any blocked inserters.
+- **Consumer wake:** `consumer_mu: Mutex<()>` + `consumer_cv: Condvar`. The
+  mutex protects no data state; it only closes the check-then-park window in
+  `sample()`. Drainers notify when `committed_head` advances and
+  `is_sample_ready()` is true.
+- **Producer wake:** `space_available: Notify` guarded by
+  `producer_waiters: CachePadded<AtomicUsize>` and RAII `WaiterGuard`.
+  `wait_for_space()` registers `space_available.notified()` *before*
+  incrementing `producer_waiters` (`SeqCst`), rechecks `shutdown` and
+  `can_claim_any()`, and awaits only if still blocked. `WaiterGuard::drop`
+  decrements the counter even if the awaiting task is cancelled. On the
+  consumer side, `maybe_wake_producers()` loads `producer_waiters` (`SeqCst`)
+  and skips `notify_waiters()` when nobody is waiting.
+- **Shutdown:** `shutdown()` sets `shutdown = true` (`SeqCst`), calls
+  `consumer_cv.notify_all()` under `consumer_mu`, and calls
+  `space_available.notify_waiters()`.
 
-## Why `Cell<bool>` is sound
+## Consumer path & `release_previous`
 
-`has_previous_batch` is a `Cell<bool>`, non-`Sync`. That's only OK because
-*only the consumer touches it*, and there's only one consumer. The
-`unsafe impl Sync for Store` is conditional on this invariant. If
-multi-consumer sampling is ever added, this field needs to become an
-atomic or move into the consumer's stack frame.
+On entry to `sample()` / `try_sample()`:
+
+1. `release_and_maybe_wake()` calls `sampler.release_previous(&self.claimed)`.
+   For `Fifo`, this advances `write_limit` by `batch_size` (releasing the
+   previous batch's slots) and wakes waiting producers. For `Uniform` and
+   `Prioritised`, it returns `false` because `write_limit` only advances after
+   gathering into the ping-pong staging buffer.
+2. Wait until `is_sample_ready()` is true (checks `sampler.is_ready(...)`, and
+   when `!L::IS_UNCONSTRAINED`, checks `rate_limiter.can_sample(live, head)`).
+3. `finish_sample()` calls `sampler.sample(&self.ring, &self.claimed, &self.committed)`
+   and calls `rate_limiter.on_sample(view.count)`. If either reports producers
+   may now proceed, it calls `maybe_wake_producers()`.
+
+## Type-erasure seam (`StoreOps`)
+
+`StoreOps` is an object-safe trait implemented for every `Store<S, L>`:
+
+- `size()`
+- `has_priorities()`
+- `sample()`
+- `submit_sync_with_priority(arrays, priority)`
+- `update_priorities(keys, priorities)`
+- `shutdown()`
+
+`PyServer` holds `Arc<dyn StoreOps>`, keeping Python bindings independent of
+the sampler/rate-limiter type parameters while all Rust hot paths remain
+monomorphised. `DrainerPool::new<S, L>` takes `Arc<Store<S, L>>` directly and
+monomorphises `drainer_task<S, L>` per pool.

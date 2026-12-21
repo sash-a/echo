@@ -60,10 +60,15 @@ client.close()
 leaf has shape `(batch_size, *leaf.shape)`.
 
 !!! warning "These arrays are zero-copy views, not copies"
-    Leaves of `sample.batch` point directly into Rust-owned ring-buffer
-    memory and are **invalidated on the next iteration**. Don't store
+    Leaves of `sample.batch` point directly into Rust-owned memory (ring
+    buffers for `Fifo`, ping-pong staging buffers for `Uniform` /
+    `Prioritised`) and are **invalidated on the next iteration**. Don't store
     references across loop iterations without copying. See
     [Zero-copy batches](guides/zero-copy.md) for the full rules.
+
+Pass `sampler=Uniform(...)` or `sampler=Prioritised(...)` (and optionally
+`rate_limiter=MinSize(...)` or `SampleToInsertRatio(...)`) for off-policy
+replay; see [Replay buffers & rate limiters](guides/replay-buffers.md).
 
 ## Accumulating multi-step rollouts
 

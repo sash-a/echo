@@ -7,7 +7,16 @@ import time
 import numpy as np
 import pytest
 from conftest import free_port, wait_for_listen
-from echo import Fifo, MinSize, SampleToInsertRatio, Server, TcpClient, TcpTransport, Uniform
+from echo import (
+    Fifo,
+    MinSize,
+    Prioritised,
+    SampleToInsertRatio,
+    Server,
+    TcpClient,
+    TcpTransport,
+    Uniform,
+)
 
 EXAMPLE = {
     "id": np.zeros((1,), dtype=np.int64),
@@ -327,3 +336,54 @@ class TestRateLimiterValidation:
     def test_invalid_rate_limiter_raises_value_error(self, kwargs):
         with pytest.raises(ValueError):
             Server(EXAMPLE, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        Fifo(),
+        Uniform(seed=11),
+        Prioritised(priority_exponent=0.5, seed=11),
+    ],
+    ids=["fifo", "uniform", "prioritised"],
+)
+@pytest.mark.parametrize(
+    "limiter",
+    [
+        None,
+        MinSize(min_size_to_sample=8),
+        SampleToInsertRatio(
+            samples_per_insert=1.0,
+            min_size_to_sample=8,
+            error_buffer=4.0,
+        ),
+    ],
+    ids=["unconstrained", "min_size", "sample_to_insert_ratio"],
+)
+def test_all_sampler_and_rate_limiter_combinations_end_to_end(sampler, limiter):
+    kwargs = {"capacity": 16, "sampler": sampler, "rate_limiter": limiter}
+    if not isinstance(sampler, Fifo):
+        kwargs["chunk_size"] = 4
+
+    server = Server(EXAMPLE, batch_size=4, **kwargs)
+    try:
+        for i in range(8):
+            if isinstance(sampler, Prioritised):
+                server.submit(_item(i), priority=float(i + 1))
+            else:
+                server.submit(_item(i))
+        sample = server.sample()
+        assert sample is not None
+        assert sample.batch["id"].shape == (4, 1)
+        if isinstance(sampler, Fifo):
+            assert sample.info.keys is None
+            assert sample.info.probabilities is None
+            assert sample.info.priorities is None
+            np.testing.assert_array_equal(sample.batch["id"].flatten(), [0, 1, 2, 3])
+        else:
+            assert sample.info.keys is not None and len(sample.info.keys) == 4
+            assert sample.info.probabilities is not None
+            assert (sample.info.priorities is not None) == isinstance(sampler, Prioritised)
+            assert sample.info.store_size == 8
+    finally:
+        server.close()

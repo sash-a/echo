@@ -1,74 +1,60 @@
 # Ring buffer
 
-`PytreeRingBuf` (`src/ring_buf.rs`) is the raw backing store: one
-`Vec<u8>` per array in the flattened pytree, sized for `capacity` slots.
-There is **no synchronisation in this type at all**.
+`RingBuffer` (`src/ring_buf.rs`) is the raw columnar backing store: one
+`Vec<u8>` per flattened pytree leaf, sized for `capacity` slots (`R = capacity +
+headroom`, computed by [`Store`](store.md)). There is **no synchronisation and
+no `batch_size` or `Headroom` policy inside this type**.
 
 ## Why no synchronisation
 
-Adding atomics or locks to the buffer itself would mean either a global
-lock around every slot access, or a per-slot atomic flag that doubles the
-cacheline traffic for no real benefit (the writers already coordinate
-through the `Store`'s write cursor).
+Writers already coordinate through `Claimed` and `Committed` in
+[`Store`](store.md). Putting locks or per-slot atomics inside `RingBuffer`
+would duplicate that work and double cacheline traffic for no benefit.
 
-Instead, the contract is that the caller (always the `Store` in this
-codebase) must guarantee disjoint access. Concurrent writers reserve
-different slot indices via CAS on the cursor; the consumer reads only
-after writers have committed. That makes the buffer itself a dumb byte
-array with `UnsafeCell` for interior mutability.
-
-The `unsafe impl Sync for PytreeRingBuf` is sound only because of this
-external contract. The safety comment in the source documents it in
-detail.
+Instead, the caller guarantees disjoint access: concurrent writers claim
+distinct `Slot` indices via CAS on `Claimed::claimed`, and the consumer reads
+only committed `Slot`s guaranteed disjoint from `[claimed, write_limit)`.
+`unsafe impl Sync for RingBuffer` depends on this external contract.
 
 ## Layout
 
-`capacity` slots, each split across `num_arrays` separate `Vec<u8>`s. Slot
-`i` of array `j` lives at offset `i * slot_bytes[j]` inside `buffers[j]`.
+`capacity` slots split across `num_arrays` separate `Vec<u8>` buffers. Slot `i`
+of array `j` lives at byte offset `i * slot_bytes[j]` inside `buffers[j]`.
 
-So a 32-batch with three arrays takes three separate `Vec<u8>`s of
-`32 * slot_bytes[j]` each, not one interleaved buffer. This matters for
-**zero-copy reads**: `range_ptr(j, start, count)` returns a `(ptr, len)`
-slice covering `count` contiguous slots of array `j`. The Python side wraps
-that pointer in a numpy view with stride `slot_bytes[j]`.
+- **`Fifo` (contiguous zero-copy views):** `range_ptr(j, start, count)` returns
+  `(ptr, len)` for `count` contiguous slots of array `j`, wrapped directly in a
+  numpy view without copying.
+- **`Uniform` and `Prioritised` (scattered gather):** `slot_ref(slot, j)`
+  returns `&[u8]` for one slot, copied array-major into a
+  [`PingPongStaging`](sampler.md#ping-pong-staging-buffers) bank during
+  `sample()`.
 
-An interleaved layout would force a strided numpy view or a copy to get
-one array out. Separate buffers per array means contiguous, stride-free
-numpy views, and the consumer never sees a slow path.
-
-## Capacity must be a multiple of `batch_size`
-
-The constructor asserts `capacity % batch_size == 0`. This is what
-guarantees that any one batch lives in a contiguous slot range; no batch
-ever spans the wrap-around point. That property is what lets the
-`Contiguous { start, count }` sample result type exist at all; without it
-we'd need a scatter-gather variant.
+`RingBuffer::new` only requires `capacity > 0` and `!slot_bytes.is_empty()`.
+Chunk divisibility (`capacity % chunk_size == 0`) and `batch_size` checks live
+in `Store::new` and `py_bindings.rs`.
 
 ## Optional host-memory pinning
 
-`pin_host_memory` CUDA-page-locks every backing `Vec<u8>`, so a host-to-device
-copy of a sampled view is a DMA transfer rather than a chunked staging copy. The
-module that does it is covered in [Host-memory pinning](host-pinning.md).
+`pin_host_memory` / `pin_with` CUDA-page-locks every backing `Vec<u8>` with
+all-or-nothing rollback on failure and automatic unregistration in `Drop`
+(before the `Vec` fields are freed). Because the buffers are allocated once in
+`new` and never resized, registrations remain valid for the struct's lifetime.
 
-What matters here is that the registration stays valid for the buffer's whole
-life: the buffers are allocated once in `new` and never reallocated or resized.
-Page-locking pins the physical pages behind specific addresses, so a growable
-buffer would invalidate its own registration on the first reallocation.
+Whether `RingBuffer` is actually pinned depends on the `Sampler`:
 
-`Drop` owns the reverse. `pinned_with: Option<CudaApi>` records the runtime the
-buffers were registered with, and `Drop` unregisters before the `Vec`s are freed —
-`Drop::drop` runs before a struct's fields are dropped, so the memory is still
-valid there. It is also why pinning is a separate step after construction rather
-than part of `new`; see
-[Why registration is not in the constructor](host-pinning.md#why-registration-is-not-in-the-constructor).
+- **`Fifo`** delegates `Sampler::pin_with` to `RingBuffer::pin_with`.
+- **`Uniform` and `Prioritised`** delegate `Sampler::pin_with` to
+  `PingPongStaging::pin_with` instead, leaving `RingBuffer` pageable.
 
-The buffers are page-*un*aligned in practice (glibc returns large allocations at a
-small offset into a page). Measurement showed aligning them buys ~1.6% of copy
+See [Host-memory pinning](host-pinning.md) for details.
+
+The buffers are page-*un*aligned in practice (glibc returns large allocations at
+a small offset into a page). Measurement showed aligning them buys ~1.6% of copy
 time and nothing on host-thread occupancy, so `Vec<u8>` stays.
 
 ## What this type does not do
 
-- Track which slots are in use (the `Store` does that via the write/read
-  cursors).
-- Notify anything (the `Sampler` does that via its condvar).
-- Free anything (it's pre-allocated for the server's lifetime).
+- Track claimed, committed, or live slots (`Store` and `Sampler` do).
+- Enforce `Headroom` or `batch_size` divisibility (`Store` does).
+- Notify waiters (`Store` owns the park/wake primitives).
+- Resize or free memory before `Drop`.

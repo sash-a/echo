@@ -1,4 +1,4 @@
-//! Optional CUDA host-memory pinning (page-locking) of the ring buffers.
+//! Optional CUDA host-memory pinning (page-locking) of sampler DMA source buffers.
 //!
 //! Copying out of pageable memory is not a DMA transfer: the driver stages it
 //! through a small internal pinned buffer in CPU-executed chunks, holding the
@@ -117,7 +117,7 @@ impl fmt::Display for PinError {
                 len,
             } => write!(
                 f,
-                "pin_host_memory=True but cudaHostRegister failed with {name} ({code}) on ring \
+                "pin_host_memory=True but cudaHostRegister failed with {name} ({code}) on \
                  buffer {region_index} ({len} bytes). Registrations made before the failure have been \
                  rolled back. A usable CUDA device must be visible to this process; construct the \
                  Server after CUDA is initialised."
