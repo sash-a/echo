@@ -36,15 +36,25 @@ pub struct TransportQueueItem {
     #[cfg(feature = "detailed-metrics")]
     pub pushed_at: Instant,
     pub data: Sample,
+    pub priority: Option<f64>,
     free_pool: Arc<ArrayQueue<Vec<u8>>>,
 }
 
 impl TransportQueueItem {
     pub fn new(data: Sample, free_pool: Arc<ArrayQueue<Vec<u8>>>) -> Self {
+        Self::with_priority(data, None, free_pool)
+    }
+
+    pub fn with_priority(
+        data: Sample,
+        priority: Option<f64>,
+        free_pool: Arc<ArrayQueue<Vec<u8>>>,
+    ) -> Self {
         Self {
             #[cfg(feature = "detailed-metrics")]
             pushed_at: Instant::now(),
             data,
+            priority,
             free_pool,
         }
     }
@@ -81,7 +91,11 @@ impl SampleSender {
     }
 
     pub async fn push(&self, data: Sample) {
-        let mut entry = TransportQueueItem::new(data, self.free_pool.clone());
+        self.push_with_priority(data, None).await;
+    }
+
+    pub async fn push_with_priority(&self, data: Sample, priority: Option<f64>) {
+        let mut entry = TransportQueueItem::with_priority(data, priority, self.free_pool.clone());
         loop {
             // Register interest before the push so a notify_one racing with us
             // between a failed push and the await lands as a permit.
@@ -290,9 +304,16 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
         }
     }
     let slices: Vec<&[u8]> = batch.iter().map(|e| e.data.as_slice()).collect();
-    store
-        .insert_batch(&slices, array_sizes, Some(metrics))
-        .await;
+    if S::HAS_PRIORITIES {
+        let priorities: Vec<Option<f64>> = batch.iter().map(|e| e.priority).collect();
+        store
+            .insert_batch_with_priorities(&slices, Some(&priorities), array_sizes, Some(metrics))
+            .await;
+    } else {
+        store
+            .insert_batch(&slices, array_sizes, Some(metrics))
+            .await;
+    }
 
     #[cfg(feature = "detailed-metrics")]
     metrics.record_drain_round_ns(round_start.elapsed().as_nanos() as u64);

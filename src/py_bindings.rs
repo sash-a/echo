@@ -839,6 +839,7 @@ fn build_py_server<S: Sampler + 'static, L: RateLimiter + 'static>(
                     pool.clone(),
                     transport_specs,
                     tcp.port,
+                    store.has_priorities(),
                 ))
             } else {
                 return Err(PyValueError::new_err("transport must be TcpTransport"));

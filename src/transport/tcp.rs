@@ -17,15 +17,16 @@ use crate::ingress::DrainerPool;
 /// anything else, so an unrelated server (or a future incompatible echo)
 /// surfaces as a clear handshake error.
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"ECHO";
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
-/// Encode the handshake message (magic + version + array specs) into bytes.
-/// Format: [4 magic] [u8 version] [u32 num_arrays] then per array
+/// Encode the handshake message (magic + version + has_priority + array specs) into bytes.
+/// Format: [4 magic] [u8 version] [u8 has_priority] [u32 num_arrays] then per array
 /// [u32 dtype_size] [u32 ndim] [u32 x ndim shape]
-pub fn encode_handshake(specs: &[ArraySpec]) -> Vec<u8> {
+pub fn encode_handshake(specs: &[ArraySpec], has_priority: bool) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(&PROTOCOL_MAGIC);
     buf.push(PROTOCOL_VERSION);
+    buf.push(u8::from(has_priority));
     buf.extend_from_slice(&(specs.len() as u32).to_le_bytes());
     for spec in specs {
         buf.extend_from_slice(&(spec.dtype_size as u32).to_le_bytes());
@@ -48,6 +49,7 @@ pub struct TcpTransport {
     drainer_pool: Arc<DrainerPool>,
     specs: Vec<ArraySpec>,
     port: u16,
+    has_priority: bool,
     state: Mutex<Option<State>>,
 }
 
@@ -57,12 +59,14 @@ impl TcpTransport {
         drainer_pool: Arc<DrainerPool>,
         specs: Vec<ArraySpec>,
         port: u16,
+        has_priority: bool,
     ) -> Self {
         Self {
             num_threads,
             drainer_pool,
             specs,
             port,
+            has_priority,
             state: Mutex::new(None),
         }
     }
@@ -92,9 +96,11 @@ impl super::Transport for TcpTransport {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let drainer_pool = self.drainer_pool.clone();
         let specs = self.specs.clone();
+        let has_priority = self.has_priority;
 
         rt.spawn(async move {
-            if let Err(e) = run_server(drainer_pool, specs, listener, shutdown_rx).await {
+            if let Err(e) = run_server(drainer_pool, specs, has_priority, listener, shutdown_rx).await
+            {
                 eprintln!("TCP server error: {e}");
             }
         });
@@ -125,10 +131,11 @@ impl super::Transport for TcpTransport {
 async fn run_server(
     drainer_pool: Arc<DrainerPool>,
     specs: Vec<ArraySpec>,
+    has_priority: bool,
     listener: std::net::TcpListener,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let handshake = encode_handshake(&specs);
+    let handshake = encode_handshake(&specs, has_priority);
     let payload_size: usize = specs.iter().map(|s| s.num_bytes()).sum();
     // Registers with this runtime's reactor, so it has to happen in-task.
     let listener = TcpListener::from_std(listener)?;
@@ -143,7 +150,7 @@ async fn run_server(
                         let handshake = handshake.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(
-                                stream, sender, &handshake, payload_size,
+                                stream, sender, &handshake, payload_size, has_priority,
                             ).await {
                                 eprintln!("TCP connection error from {peer}: {e}");
                             }
@@ -166,6 +173,7 @@ async fn handle_connection(
     sender: crate::ingress::SampleSender,
     handshake: &[u8],
     payload_size: usize,
+    has_priority: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     stream.set_nodelay(true)?;
 
@@ -183,7 +191,21 @@ async fn handle_connection(
             Err(e) => return Err(e.into()),
         }
 
-        sender.push(buf).await;
+        if has_priority {
+            let mut prio_bytes = [0u8; 8];
+            stream.read_exact(&mut prio_bytes).await?;
+            let p = f64::from_le_bytes(prio_bytes);
+            let priority = if p.is_nan() {
+                None
+            } else if !p.is_finite() || p < 0.0 {
+                return Err(format!("invalid wire priority: {p}").into());
+            } else {
+                Some(p)
+            };
+            sender.push_with_priority(buf, priority).await;
+        } else {
+            sender.push(buf).await;
+        }
 
         // Send 1-byte ack
         stream.write_all(&[0x01]).await?;

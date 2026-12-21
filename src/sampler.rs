@@ -17,6 +17,9 @@ use crate::sum_tree::SumTree;
 /// Strategy owning readiness, batch selection, write-limit advancement, and
 /// any staging buffers. Implementations must stay non-blocking.
 pub trait Sampler: Send + Sync {
+    /// Compile-time flag so non-prioritised stores skip priority handling entirely.
+    const HAS_PRIORITIES: bool = false;
+
     /// Number of slots per claim/commit chunk.
     fn chunk_size(&self) -> usize;
 
@@ -540,6 +543,8 @@ unsafe impl Sync for Prioritised {}
 unsafe impl Send for Prioritised {}
 
 impl Sampler for Prioritised {
+    const HAS_PRIORITIES: bool = true;
+
     #[inline]
     fn chunk_size(&self) -> usize {
         self.chunk_size
