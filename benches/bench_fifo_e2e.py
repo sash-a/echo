@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ import numpy as np
 import optree
 
 import echo
-from echo import ConnectionClosedError, Server, TcpClient, TcpTransport
+from echo import Server, TcpClient, TcpTransport
 
 METRIC_SPECS = (
     ("throughput_samples_per_s", "higher"),
@@ -30,14 +31,7 @@ METRIC_SPECS = (
 
 def build_example() -> dict[str, np.ndarray]:
     """Atari-like RL pytree (~55 KiB/sample) with a scalar send timestamp."""
-    return {
-        "obs": np.zeros((84, 84, 4), dtype=np.uint8),
-        "action": np.zeros((1,), dtype=np.int32),
-        "reward": np.zeros((1,), dtype=np.float32),
-        "done": np.zeros((1,), dtype=np.uint8),
-        "next_obs": np.zeros((84, 84, 4), dtype=np.uint8),
-        "_send_ts": np.zeros((), dtype=np.float64),
-    }
+    return optree.tree_map(np.zeros_like, build_sample(0))
 
 
 def build_sample(seed: int) -> dict[str, np.ndarray]:
@@ -149,8 +143,17 @@ def _actor_loop(
         while not stop_event.is_set():
             send_ts[()] = time.perf_counter()
             client.send(sample)
-    except (ConnectionClosedError, BrokenPipeError, OSError):
+    except OSError:
         pass
+
+
+def _git_value(args: list[str], cwd: Path) -> str | None:
+    try:
+        return subprocess.check_output(
+            ["git", *args], cwd=cwd, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def run_benchmark(
@@ -216,6 +219,7 @@ def run_benchmark(
         for client in clients:
             client.close()
 
+    git_cwd = Path(echo.__file__).resolve().parent if echo.__file__ else Path(__file__).resolve().parent
     metrics = compute_metrics(np.concatenate(latencies), elapsed_s)
     return {
         "config": {
@@ -230,6 +234,8 @@ def run_benchmark(
         "environment": {
             "echo_version": echo.__version__,
             "echo_path": echo.__file__,
+            "git_commit": _git_value(["rev-parse", "--short", "HEAD"], git_cwd),
+            "git_branch": _git_value(["rev-parse", "--abbrev-ref", "HEAD"], git_cwd),
             "python_version": platform.python_version(),
             "platform": platform.platform(),
             "cpu_count": os.cpu_count(),
@@ -245,7 +251,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=256, help="Samples per emitted batch")
     parser.add_argument("--num-batches", type=int, default=200, help="Measured batches")
     parser.add_argument("--warmup-batches", type=int, default=20, help="Unmeasured warmup batches")
-    parser.add_argument("--num-buffers", type=int, default=3, help="Ring buffer batch slots")
+    parser.add_argument("--num-buffers", type=int, default=3, help="Ring buffer batches")
     parser.add_argument("--max-inflight", type=int, default=32, help="Per-client unacked messages")
     parser.add_argument(
         "--max-regression-pct",
@@ -287,11 +293,12 @@ def main(argv: list[str] | None = None) -> int:
         baseline = json.loads(args.compare.read_text())
         if baseline.get("config") != result["config"]:
             print(
-                f"WARNING: config mismatch vs {args.compare}:\n"
+                f"ERROR: config mismatch vs {args.compare}:\n"
                 f"  baseline={baseline.get('config')}\n"
                 f"  current ={result['config']}",
                 file=sys.stderr,
             )
+            return 1
         rows, has_regression = compare_metrics(
             baseline["metrics"],
             result["metrics"],
