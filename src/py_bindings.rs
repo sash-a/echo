@@ -137,16 +137,20 @@ impl PyServer {
             Some(metrics.clone()),
         );
 
-        // If this constructor returns, every DMA buffer is registered.
+        // The guarantee: if this constructor returns, every ring buffer is
+        // registered. Anything short of that raises, so a workload can never be
+        // measured against a pinning path that silently did nothing.
         if pin_host_memory {
-            // Release the GIL across CUDA calls to avoid lock-order deadlocks.
+            // Holding the GIL across a CUDA call would also let echo deadlock
+            // against a thread that holds a CUDA lock and wants the GIL.
             let roots = cuda_vendor_roots(py);
             py.detach(|| store.pin_host_memory(&roots))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         }
         let store = Arc::new(store);
 
-        // Drainer pool + transport are only needed when a transport is configured.
+        // Drainer pool + transport are only needed when there's a network
+        // transport; in-process submit() skips both and writes directly.
         let (drainer_pool, boxed_transport) = match transport {
             Some(t) => {
                 let pool = Arc::new(DrainerPool::new(

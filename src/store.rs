@@ -18,10 +18,27 @@ use crate::rate_limiter::RateLimiter;
 use crate::ring_buf::RingBuffer;
 use crate::sampler::Sampler;
 
-/// View into a sampled batch. Each entry in `arrays` is `(raw_address, byte_len)`.
+/// Zero-copy view into a batch of samples.
+/// Each entry in `arrays` is (raw_address, total_bytes) for one array across the batch.
 pub struct ConsumerView {
     pub arrays: Vec<(usize, usize)>,
     pub count: usize,
+}
+
+/// Decrements `producer_waiters` even if the awaiting task is cancelled.
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Producer claim cursor and consumer-advanced write limit.
@@ -108,6 +125,16 @@ impl Claimed {
         self.write_limit.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn claimed_seq_cst(&self) -> usize {
+        self.claimed.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn write_limit_seq_cst(&self) -> usize {
+        self.write_limit.load(Ordering::SeqCst)
+    }
+
     /// Monotonically raise `write_limit` to `new_limit`; returns `true` if raised.
     pub fn advance_write_limit(&self, new_limit: usize) -> bool {
         let mut cur = self.write_limit.load(Ordering::Acquire);
@@ -115,7 +142,7 @@ impl Claimed {
             match self.write_limit.compare_exchange_weak(
                 cur,
                 new_limit,
-                Ordering::Release,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
                 Ok(_) => return true,
@@ -127,7 +154,7 @@ impl Claimed {
 
     #[inline]
     pub fn fetch_add_write_limit(&self, delta: usize) -> usize {
-        self.write_limit.fetch_add(delta, Ordering::Release)
+        self.write_limit.fetch_add(delta, Ordering::SeqCst)
     }
 
     #[inline]
@@ -146,7 +173,6 @@ pub struct Committed {
     committed_head: CachePadded<AtomicUsize>,
     chunk_committed: Box<[CachePadded<AtomicUsize>]>,
     chunk_size: usize,
-    ring_capacity: usize,
 }
 
 impl Committed {
@@ -169,7 +195,6 @@ impl Committed {
             committed_head: CachePadded::new(AtomicUsize::new(0)),
             chunk_committed,
             chunk_size,
-            ring_capacity,
         }
     }
 
@@ -186,10 +211,12 @@ impl Committed {
         );
         let num_chunks = self.chunk_committed.len();
         let chunk_idx = start_pos / self.chunk_size;
-        let cid = chunk_idx % num_chunks;
+        let chunk_id = chunk_idx % num_chunks;
         let lap = chunk_idx / num_chunks;
+        // Counters grow monotonically across laps so targets never need a reset.
+        // SeqCst orders chunk completion with head advancement across threads.
         let target = (lap + 1) * self.chunk_size;
-        let prev = self.chunk_committed[cid].fetch_add(n, Ordering::SeqCst);
+        let prev = self.chunk_committed[chunk_id].fetch_add(n, Ordering::SeqCst);
         if prev + n != target {
             return None;
         }
@@ -197,24 +224,24 @@ impl Committed {
         let mut old_head = None;
         let mut new_head = 0;
         loop {
-            let ch = self.committed_head.load(Ordering::SeqCst);
-            let ch_idx = ch / self.chunk_size;
-            let ch_cid = ch_idx % num_chunks;
-            let ch_lap = ch_idx / num_chunks;
-            let ch_target = (ch_lap + 1) * self.chunk_size;
-            if self.chunk_committed[ch_cid].load(Ordering::SeqCst) != ch_target {
+            let head = self.committed_head.load(Ordering::SeqCst);
+            let head_chunk_idx = head / self.chunk_size;
+            let head_chunk_id = head_chunk_idx % num_chunks;
+            let head_lap = head_chunk_idx / num_chunks;
+            let head_target = (head_lap + 1) * self.chunk_size;
+            if self.chunk_committed[head_chunk_id].load(Ordering::SeqCst) != head_target {
                 break;
             }
-            let next = ch + self.chunk_size;
+            let next = head + self.chunk_size;
             match self.committed_head.compare_exchange_weak(
-                ch,
+                head,
                 next,
                 Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
                     if old_head.is_none() {
-                        old_head = Some(ch);
+                        old_head = Some(head);
                     }
                     new_head = next;
                 }
@@ -227,16 +254,6 @@ impl Committed {
     #[inline]
     pub fn head(&self) -> usize {
         self.committed_head.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    pub fn chunk_size(&self) -> usize {
-        self.chunk_size
-    }
-
-    #[inline]
-    pub fn ring_capacity(&self) -> usize {
-        self.ring_capacity
     }
 }
 
@@ -253,7 +270,10 @@ pub struct Store<S: Sampler, L: RateLimiter> {
     metrics: Option<Arc<Metrics>>,
     consumer_mu: Mutex<()>,
     consumer_cv: Condvar,
+    /// Wakes async inserters when space becomes available.
     space_available: Notify,
+    /// Slow-path waiter count so `sample` skips `notify_waiters` when uncontended.
+    producer_waiters: CachePadded<AtomicUsize>,
     shutdown: AtomicBool,
 }
 
@@ -307,11 +327,15 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             consumer_mu: Mutex::new(()),
             consumer_cv: Condvar::new(),
             space_available: Notify::new(),
+            producer_waiters: CachePadded::new(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
         }
     }
 
-    /// Page-lock the sampler's DMA source buffers; runs before sharing the store.
+    /// Page-lock the sampler's DMA source buffers; see [`RingBuffer::pin_host_memory`].
+    ///
+    /// `&mut self` puts this before the store is shared, so a caller that fails
+    /// to finish building unregisters by dropping it.
     pub fn pin_host_memory(&mut self, cuda_vendor_roots: &[PathBuf]) -> Result<(), PinError> {
         let api = *host_pinning::api(cuda_vendor_roots)?;
         self.pin_with(api)
@@ -334,18 +358,23 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         self.capacity
     }
 
-    /// Live committed items available to the sampler. Relaxed; metric-only.
+    /// Items currently committed and visible to the sampler. Relaxed; metric-only.
     pub fn size(&self) -> usize {
         self.sampler.live_size(&self.claimed, &self.committed)
     }
 
     #[inline]
     fn is_sample_ready(&self) -> bool {
-        self.sampler.is_ready(&self.claimed, &self.committed)
-            && self.rate_limiter.can_sample(
-                self.sampler.live_size(&self.claimed, &self.committed),
-                self.committed.head(),
-            )
+        if !self.sampler.is_ready(&self.claimed, &self.committed) {
+            return false;
+        }
+        if L::IS_UNCONSTRAINED {
+            return true;
+        }
+        self.rate_limiter.can_sample(
+            self.sampler.live_size(&self.claimed, &self.committed),
+            self.committed.head(),
+        )
     }
 
     #[inline]
@@ -359,38 +388,97 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         }
     }
 
-    /// Async single-sample insert. Parks on `space_available` when blocked and returns on shutdown.
+    #[inline]
+    fn maybe_wake_producers(&self) {
+        // notify_waiters stores no permit and only wakes registered waiters.
+        // SeqCst pairs with `WaiterGuard::enter` and `can_claim_any` on the slow path.
+        if self.producer_waiters.load(Ordering::SeqCst) > 0 {
+            self.space_available.notify_waiters();
+        }
+    }
+
+    #[inline]
+    fn can_claim_any(&self) -> bool {
+        let claimed = self.claimed.claimed_seq_cst();
+        let write_limit = self.claimed.write_limit_seq_cst();
+        if claimed >= write_limit {
+            return false;
+        }
+        if L::IS_UNCONSTRAINED {
+            return true;
+        }
+        self.rate_limiter.insert_allowance(claimed) > 0
+    }
+
+    async fn wait_for_space(&self) -> bool {
+        // Register `notified()` before incrementing `producer_waiters` so a
+        // notify_waiters firing before `.await` advances the generation and wakes it.
+        let notified = self.space_available.notified();
+        let _guard = WaiterGuard::enter(&self.producer_waiters);
+        if self.is_shutdown() {
+            return false;
+        }
+        if self.can_claim_any() {
+            return true;
+        }
+        notified.await;
+        true
+    }
+
+    #[inline]
+    fn write_single_slot(&self, pos: usize, arrays: &[&[u8]]) {
+        let slot = pos % self.claimed.ring_capacity();
+        for (i, &data) in arrays.iter().enumerate() {
+            debug_assert_eq!(data.len(), self.specs[i].num_bytes());
+            unsafe {
+                let dst = self.ring.slot_mut(slot, i);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            }
+        }
+        self.sampler.write_initial_priority(slot, None);
+        if self.committed.commit(pos, 1).is_some() {
+            self.maybe_notify_consumer();
+        }
+    }
+
+    #[inline]
+    fn release_and_maybe_wake(&self) {
+        if self.sampler.release_previous(&self.claimed) {
+            self.maybe_wake_producers();
+        }
+    }
+
+    #[inline]
+    fn finish_sample(&self) -> ConsumerView {
+        let (view, wake_producers) =
+            self.sampler
+                .sample(&self.ring, &self.claimed, &self.committed);
+        if self.rate_limiter.on_sample(view.count) || wake_producers {
+            self.maybe_wake_producers();
+        }
+        view
+    }
+
+    /// Async insert. Awaits on `space_available` when blocked and returns on shutdown.
     pub async fn insert(&self, arrays: &[&[u8]]) {
-        let ring_capacity = self.claimed.ring_capacity();
         loop {
-            let notified = self.space_available.notified();
             if self.is_shutdown() {
                 return;
             }
             let allowance = self.rate_limiter.insert_allowance(self.claimed.claimed());
             let Some((pos, _n)) = self.claimed.try_claim(1, allowance, None) else {
-                notified.await;
+                if !self.wait_for_space().await {
+                    return;
+                }
                 continue;
             };
-            let slot = pos % ring_capacity;
-            for (i, &data) in arrays.iter().enumerate() {
-                debug_assert_eq!(data.len(), self.specs[i].num_bytes());
-                unsafe {
-                    let dst = self.ring.slot_mut(slot, i);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
-                }
-            }
-            self.sampler.write_initial_priority(slot, None);
-            if self.committed.commit(pos, 1).is_some() {
-                self.maybe_notify_consumer();
-            }
+            self.write_single_slot(pos, arrays);
             return;
         }
     }
 
-    /// Synchronous single-sample insert. Spins when blocked and returns on shutdown.
+    /// Synchronous insert. Spins when blocked and returns on shutdown.
     pub fn insert_sync(&self, arrays: &[&[u8]]) {
-        let ring_capacity = self.claimed.ring_capacity();
         loop {
             if self.is_shutdown() {
                 return;
@@ -400,24 +488,14 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 std::hint::spin_loop();
                 continue;
             };
-            let slot = pos % ring_capacity;
-            for (i, &data) in arrays.iter().enumerate() {
-                debug_assert_eq!(data.len(), self.specs[i].num_bytes());
-                unsafe {
-                    let dst = self.ring.slot_mut(slot, i);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
-                }
-            }
-            self.sampler.write_initial_priority(slot, None);
-            if self.committed.commit(pos, 1).is_some() {
-                self.maybe_notify_consumer();
-            }
+            self.write_single_slot(pos, arrays);
             return;
         }
     }
 
-    /// Async batch insert claiming up to one chunk per CAS.
-    /// Records `samples_inserted` before `commit` so counts precede consumer wakeup.
+    /// Async batch insert. Reserves up to chunk_size slots per CAS and does
+    /// one commit fetch_add per reservation. Pass `metrics` from a drainer to
+    /// record counters on its per-drainer cache line; pass None for in-process `submit`.
     pub async fn insert_batch(
         &self,
         samples: &[&[u8]],
@@ -427,7 +505,6 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         let ring_capacity = self.claimed.ring_capacity();
         let mut done = 0;
         while done < samples.len() {
-            let notified = self.space_available.notified();
             if self.is_shutdown() {
                 return;
             }
@@ -436,7 +513,9 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 self.claimed
                     .try_claim(samples.len() - done, allowance, metrics)
             else {
-                notified.await;
+                if !self.wait_for_space().await {
+                    return;
+                }
                 continue;
             };
             #[cfg(feature = "detailed-metrics")]
@@ -457,6 +536,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if let Some(m) = metrics {
                 #[cfg(feature = "detailed-metrics")]
                 if let Some(t) = memcpy_start {
+                    // Single record per reservation; dividing by n gives per-sample.
                     m.record_memcpy_ns(t.elapsed().as_nanos() as u64);
                 }
                 m.record_samples_inserted(n as u64);
@@ -469,10 +549,9 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     }
 
     /// Block until a batch is ready. Returns `None` on shutdown.
+    /// Releases the previous batch's slots on entry.
     pub fn sample(&self) -> Option<ConsumerView> {
-        if self.sampler.release_previous(&self.claimed) {
-            self.space_available.notify_waiters();
-        }
+        self.release_and_maybe_wake();
         if !self.is_sample_ready() {
             let mut guard = self.consumer_mu.lock();
             loop {
@@ -485,34 +564,20 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 self.consumer_cv.wait(&mut guard);
             }
         }
-        let (view, wake_producers) =
-            self.sampler
-                .sample(&self.ring, &self.claimed, &self.committed);
-        if self.rate_limiter.on_sample(view.count) || wake_producers {
-            self.space_available.notify_waiters();
-        }
-        Some(view)
+        Some(self.finish_sample())
     }
 
-    /// Non-blocking sample. Returns `None` if not ready.
+    /// Non-blocking sample. Returns `None` if not enough data.
     pub fn try_sample(&self) -> Option<ConsumerView> {
-        if self.sampler.release_previous(&self.claimed) {
-            self.space_available.notify_waiters();
-        }
+        self.release_and_maybe_wake();
         if !self.is_sample_ready() {
             return None;
         }
-        let (view, wake_producers) =
-            self.sampler
-                .sample(&self.ring, &self.claimed, &self.committed);
-        if self.rate_limiter.on_sample(view.count) || wake_producers {
-            self.space_available.notify_waiters();
-        }
-        Some(view)
+        Some(self.finish_sample())
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::SeqCst);
         {
             let _guard = self.consumer_mu.lock();
             self.consumer_cv.notify_all();
@@ -527,30 +592,13 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
 
 /// Object-safe seam over monomorphised `Store<S, L>` for `PyServer`.
 pub trait StoreOps: Send + Sync {
-    fn batch_size(&self) -> usize;
-    fn specs(&self) -> &[ArraySpec];
-    fn capacity(&self) -> usize;
     fn size(&self) -> usize;
     fn sample(&self) -> Option<ConsumerView>;
-    fn try_sample(&self) -> Option<ConsumerView>;
     fn submit_sync(&self, arrays: &[&[u8]]);
     fn shutdown(&self);
-    fn is_shutdown(&self) -> bool;
 }
 
 impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
-    fn batch_size(&self) -> usize {
-        Store::batch_size(self)
-    }
-
-    fn specs(&self) -> &[ArraySpec] {
-        Store::specs(self)
-    }
-
-    fn capacity(&self) -> usize {
-        Store::capacity(self)
-    }
-
     fn size(&self) -> usize {
         Store::size(self)
     }
@@ -559,19 +607,11 @@ impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
         Store::sample(self)
     }
 
-    fn try_sample(&self) -> Option<ConsumerView> {
-        Store::try_sample(self)
-    }
-
     fn submit_sync(&self, arrays: &[&[u8]]) {
         Store::insert_sync(self, arrays);
     }
 
     fn shutdown(&self) {
         Store::shutdown(self);
-    }
-
-    fn is_shutdown(&self) -> bool {
-        Store::is_shutdown(self)
     }
 }

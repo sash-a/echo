@@ -49,7 +49,7 @@ pub trait Sampler: Send + Sync {
 /// Zero-copy blocking FIFO queue sampler with `chunk_size == batch_size` and zero headroom.
 pub struct Fifo {
     batch_size: usize,
-    read_cursor: CachePadded<AtomicUsize>,
+    read_pos: CachePadded<AtomicUsize>,
     /// Touched only by the single consumer thread.
     has_previous_batch: AtomicBool,
 }
@@ -59,7 +59,7 @@ impl Fifo {
         assert!(batch_size > 0, "batch_size must be > 0");
         Self {
             batch_size,
-            read_cursor: CachePadded::new(AtomicUsize::new(0)),
+            read_pos: CachePadded::new(AtomicUsize::new(0)),
             has_previous_batch: AtomicBool::new(false),
         }
     }
@@ -77,18 +77,15 @@ impl Sampler for Fifo {
     }
 
     #[inline]
-    fn is_ready(&self, _claimed: &Claimed, committed: &Committed) -> bool {
-        committed
-            .head()
-            .saturating_sub(self.read_cursor.load(Ordering::Acquire))
-            >= self.batch_size
+    fn is_ready(&self, claimed: &Claimed, committed: &Committed) -> bool {
+        self.live_size(claimed, committed) >= self.batch_size
     }
 
     #[inline]
     fn live_size(&self, _claimed: &Claimed, committed: &Committed) -> usize {
         committed
             .head()
-            .saturating_sub(self.read_cursor.load(Ordering::Acquire))
+            .saturating_sub(self.read_pos.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -107,9 +104,9 @@ impl Sampler for Fifo {
         _claimed: &Claimed,
         _committed: &Committed,
     ) -> (ConsumerView, bool) {
-        let read = self.read_cursor.load(Ordering::Relaxed);
+        let read = self.read_pos.load(Ordering::Relaxed);
         let start = read % ring.capacity();
-        self.read_cursor
+        self.read_pos
             .store(read + self.batch_size, Ordering::Release);
         self.has_previous_batch.store(true, Ordering::Relaxed);
 

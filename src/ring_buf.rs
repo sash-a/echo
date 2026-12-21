@@ -1,8 +1,14 @@
 //! Raw ring buffer backing store for pytree samples.
 //!
-//! NOT thread-safe on its own. `RingBuffer` uses `UnsafeCell` for interior
-//! mutability and exposes unsynchronized slot/range accessors; callers must
-//! ensure disjoint concurrent access (e.g. via `Store`).
+//! NOT thread-safe on its own. `RingBuffer` uses `UnsafeCell` for
+//! interior mutability and exposes unsynchronized read/write primitives
+//! (`slot_mut`, `slot_ref`, `range_ptr`). Concurrent access is only sound
+//! when the caller enforces disjointness — e.g. the `Store` partitions
+//! slots so that no two writers touch the same slot, and the consumer
+//! reads only after writers have committed.
+//!
+//! Do not use this type directly from multiple threads without external
+//! coordination.
 
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
@@ -16,7 +22,8 @@ pub struct RingBuffer {
     slot_bytes: Vec<usize>,
     /// Total number of slots.
     capacity: usize,
-    /// Runtime these buffers are registered with; `Some` cues `Drop` to unpin.
+    /// The runtime the buffers are registered with, once they are. `Some` is
+    /// `Drop`'s cue to unregister, and holding it here keeps `Drop` off a global.
     pinned_with: Option<CudaApi>,
 }
 
@@ -40,20 +47,32 @@ impl RingBuffer {
         }
     }
 
-    /// Page-lock every buffer for DMA transfers. All or nothing: a partial
-    /// failure rolls back before returning the error.
+    /// Page-lock every buffer, so a host-to-device copy of a sampled view is a
+    /// DMA transfer rather than a chunked staging copy. All or nothing: a partial
+    /// failure is rolled back before the error returns.
+    ///
+    /// Separate from `new` because a constructor returning `Err` never runs
+    /// `Drop`, so registering there would need a hand-written unregister loop on
+    /// the error path. Here `Drop` owns rollback and teardown alike.
+    ///
+    /// The buffers are contiguous and never reallocated, so a registration stays
+    /// valid for the buffer's whole life. `cuda_vendor_roots` comes from Python's
+    /// import machinery; see [`crate::host_pinning`].
     pub fn pin_host_memory(&mut self, cuda_vendor_roots: &[PathBuf]) -> Result<(), PinError> {
         self.pin_with(*host_pinning::api(cuda_vendor_roots)?)
     }
 
-    /// Like [`Self::pin_host_memory`] against a caller-supplied CUDA API.
+    /// [`Self::pin_host_memory`] against an already-resolved runtime. Split out
+    /// so tests can drive registration and teardown with stubs, without a GPU.
     pub fn pin_with(&mut self, api: CudaApi) -> Result<(), PinError> {
-        // SAFETY: buffers are never reallocated and `Drop` unregisters them.
+        // SAFETY: the regions are `self`'s own allocations, never reallocated,
+        // and `Drop` unregisters them before they are freed.
         unsafe { host_pinning::pin_all(&api, &self.regions())? };
         self.pinned_with = Some(api);
         Ok(())
     }
 
+    /// Each backing buffer as a (pointer, length) pair for the CUDA runtime.
     fn regions(&self) -> Vec<Region> {
         self.buffers
             .iter()
@@ -79,11 +98,14 @@ impl RingBuffer {
         self.slot_bytes.len()
     }
 
-    /// Mutable pointer to a slot's array data.
-    ///
+    /// Mutable pointer to a slot's array data for writing.
     /// # Safety
-    /// Caller must ensure `slot < capacity`, `array_idx < num_arrays`, and
-    /// exclusive access to `(array_idx, slot)`.
+    /// - `slot` must be `< self.capacity`
+    /// - `array_idx` must be `< self.num_arrays()`
+    /// - Caller must ensure exclusive access to this slot index; no other thread
+    ///   may read or write the same `(array_idx, slot)` pair concurrently.
+    ///
+    /// Different slot indices access non-overlapping memory regions.
     pub unsafe fn slot_mut(&self, slot: usize, array_idx: usize) -> *mut u8 {
         debug_assert!(
             slot < self.capacity,
@@ -115,7 +137,9 @@ impl RingBuffer {
         &buf[offset..offset + bytes]
     }
 
-    /// Raw pointer and byte length for a contiguous range of slots in one array.
+    /// Raw pointer + byte length for a contiguous range of slots in one array.
+    /// Used to construct zero-copy ConsumerView.
+    /// start + count must not wrap.
     pub fn range_ptr(&self, array_idx: usize, start: usize, count: usize) -> (usize, usize) {
         debug_assert!(
             start + count <= self.capacity,
@@ -130,10 +154,12 @@ impl RingBuffer {
     }
 }
 
-// SAFETY: callers guarantee disjoint slot access and commit-before-read ordering.
+// Safety: RingBuffer uses UnsafeCell for interior mutability.
+// The Store guarantees that concurrent writers access disjoint slots,
+// and the consumer only reads after writers have finished.
 unsafe impl Sync for RingBuffer {}
 
-// SAFETY: all allocations are owned; transferring between threads is safe.
+// Safety: All data is heap-allocated and owned; transfer between threads is safe.
 unsafe impl Send for RingBuffer {}
 
 impl Drop for RingBuffer {
@@ -141,7 +167,10 @@ impl Drop for RingBuffer {
         let Some(api) = self.pinned_with else {
             return;
         };
-        // SAFETY: `pinned_with` is `Some` only after `pin_with` registered these regions.
+        // Drop::drop runs before the fields are dropped, so the memory is still
+        // valid here.
+        // SAFETY: `pinned_with` is Some only after `pin_with` registered exactly
+        // these regions through this same api.
         unsafe { host_pinning::unpin_all(&api, &self.regions()) };
     }
 }

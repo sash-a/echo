@@ -2,6 +2,10 @@
 
 /// Policy governing how far inserts and samples may run relative to each other.
 pub trait RateLimiter: Send + Sync {
+    /// True when `can_sample` is always true, letting `Store` skip `live_size`
+    /// and `committed.head()` loads on the consumer path.
+    const IS_UNCONSTRAINED: bool = false;
+
     /// Maximum number of slots a producer may claim given the current `claimed` cursor.
     fn insert_allowance(&self, claimed: usize) -> usize;
 
@@ -17,6 +21,8 @@ pub trait RateLimiter: Send + Sync {
 pub struct Unconstrained;
 
 impl RateLimiter for Unconstrained {
+    const IS_UNCONSTRAINED: bool = true;
+
     #[inline(always)]
     fn insert_allowance(&self, _claimed: usize) -> usize {
         usize::MAX

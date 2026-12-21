@@ -120,7 +120,7 @@ fn array_sizes(specs: &[ArraySpec]) -> Vec<usize> {
     specs.iter().map(ArraySpec::num_bytes).collect()
 }
 
-/// Built the way `PyServer::new` builds it, metrics included.
+/// Built the way `PyServer::new` builds it, sampler metrics included.
 fn make_store(
     specs: Vec<ArraySpec>,
     batch_size: usize,
@@ -266,7 +266,8 @@ fn bench_reservation(c: &mut Criterion) {
 }
 
 /// `Fifo` alone: commit one batch `chunk` positions at a time, then sample
-/// and release it. The baseline any other `Sampler` gets compared against.
+/// and release it. Unlike pre-refactor `SampleResult`, `Fifo::sample` also
+/// allocates `ConsumerView::arrays` and `release_previous` updates `write_limit`.
 fn bench_fifo_sampler(c: &mut Criterion) {
     let mut group = c.benchmark_group("fifo_sampler");
 
