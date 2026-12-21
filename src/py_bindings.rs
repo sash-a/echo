@@ -6,16 +6,17 @@ use numpy::npyffi::{
     types::{npy_intp, NPY_TYPES},
     NpyTypes, PY_ARRAY_API,
 };
-use numpy::PyArray1;
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
 use crate::array_spec::ArraySpec;
 use crate::ingress::DrainerPool;
 use crate::metrics::Metrics;
 use crate::rate_limiter::{RateLimiter, RatioLimiter, Unconstrained};
 use crate::sampler::{
-    default_headroom_for_ratio, default_uniform_headroom, Fifo, Sampler, Uniform,
+    default_headroom_for_ratio, default_uniform_headroom, Fifo, Prioritised, Sampler, Uniform,
 };
 use crate::store::{Store, StoreOps};
 use crate::transport::{self, TcpTransport};
@@ -63,9 +64,40 @@ impl PyUniform {
     }
 }
 
+/// Configuration for the without-replacement prioritised replay sampler.
+#[pyclass(name = "Prioritised", frozen, get_all)]
+pub struct PyPrioritised {
+    pub priority_exponent: f64,
+    pub sort_indices: bool,
+    pub seed: Option<u64>,
+}
+
+#[pymethods]
+impl PyPrioritised {
+    #[new]
+    #[pyo3(signature = (priority_exponent = 1.0, sort_indices = false, seed = None))]
+    fn new(priority_exponent: f64, sort_indices: bool, seed: Option<u64>) -> PyResult<Self> {
+        if !priority_exponent.is_finite() || priority_exponent < 0.0 {
+            return Err(PyValueError::new_err(
+                "priority_exponent must be finite and >= 0",
+            ));
+        }
+        Ok(Self {
+            priority_exponent,
+            sort_indices,
+            seed,
+        })
+    }
+}
+
 enum SamplerConfig {
     Fifo,
     Uniform {
+        sort_indices: bool,
+        seed: Option<u64>,
+    },
+    Prioritised {
+        priority_exponent: f64,
         sort_indices: bool,
         seed: Option<u64>,
     },
@@ -266,14 +298,22 @@ impl PyServer {
         let sampler_cfg = match sampler {
             None => SamplerConfig::Fifo,
             Some(s) if s.cast::<PyFifo>().is_ok() => SamplerConfig::Fifo,
-            Some(s) => {
-                let u = s
-                    .cast::<PyUniform>()
-                    .map_err(|_| PyValueError::new_err("sampler must be Fifo or Uniform"))?;
-                let u = u.borrow();
+            Some(s) if s.cast::<PyUniform>().is_ok() => {
+                let u = s.cast::<PyUniform>()?.borrow();
                 SamplerConfig::Uniform {
                     sort_indices: u.sort_indices,
                     seed: u.seed,
+                }
+            }
+            Some(s) => {
+                let p = s.cast::<PyPrioritised>().map_err(|_| {
+                    PyValueError::new_err("sampler must be Fifo, Uniform, or Prioritised")
+                })?;
+                let p = p.borrow();
+                SamplerConfig::Prioritised {
+                    priority_exponent: p.priority_exponent,
+                    sort_indices: p.sort_indices,
+                    seed: p.seed,
                 }
             }
         };
@@ -326,7 +366,7 @@ impl PyServer {
 
         let default_chunk = match sampler_cfg {
             SamplerConfig::Fifo => batch_size,
-            SamplerConfig::Uniform { .. } => 64.min(batch_size),
+            SamplerConfig::Uniform { .. } | SamplerConfig::Prioritised { .. } => 64.min(batch_size),
         };
         let chunk_size = match chunk_size {
             Some(cs) if cs <= 0 => return Err(PyValueError::new_err("chunk_size must be > 0")),
@@ -396,33 +436,44 @@ impl PyServer {
                 )
             }
             SamplerConfig::Uniform { sort_indices, seed } => {
-                let headroom = match write_headroom {
-                    Some(wh) if wh <= 0 => {
-                        return Err(PyValueError::new_err("write_headroom must be > 0"));
-                    }
-                    Some(wh) => {
-                        let wh = wh as usize;
-                        if !wh.is_multiple_of(chunk_size) {
-                            return Err(PyValueError::new_err(format!(
-                                "write_headroom ({wh}) must be a multiple of chunk_size ({chunk_size})"
-                            )));
-                        }
-                        wh
-                    }
-                    None => match ratio_spi {
-                        Some(spi) => default_headroom_for_ratio(chunk_size, batch_size, spi)
-                            .ok_or_else(|| {
-                                PyValueError::new_err("computed write_headroom overflow")
-                            })?,
-                        None => default_uniform_headroom(chunk_size, batch_size),
-                    },
-                };
+                let headroom = resolve_headroom(write_headroom, chunk_size, batch_size, ratio_spi)?;
                 let sampler = Uniform::new(
                     slot_bytes,
                     batch_size,
                     capacity,
                     chunk_size,
                     headroom,
+                    sort_indices,
+                    seed,
+                );
+                build_for_limiter(
+                    py,
+                    specs,
+                    batch_size,
+                    capacity,
+                    sampler,
+                    limiter,
+                    transport,
+                    transport_specs,
+                    num_drainers,
+                    producer_queue_size,
+                    pin_host_memory,
+                    metrics,
+                )
+            }
+            SamplerConfig::Prioritised {
+                priority_exponent,
+                sort_indices,
+                seed,
+            } => {
+                let headroom = resolve_headroom(write_headroom, chunk_size, batch_size, ratio_spi)?;
+                let sampler = Prioritised::new(
+                    slot_bytes,
+                    batch_size,
+                    capacity,
+                    chunk_size,
+                    headroom,
+                    priority_exponent,
                     sort_indices,
                     seed,
                 );
@@ -509,14 +560,62 @@ impl PyServer {
         Ok(Some((arrays, info)))
     }
 
+    /// Whether the server's sampler supports per-sample priorities.
+    fn has_priorities(&self) -> bool {
+        self.store.has_priorities()
+    }
+
     /// Submit raw bytes for a sample (for in-process use / testing / benchmarking).
     /// Releases the GIL so multiple Python threads can submit concurrently.
-    fn submit(&self, py: Python<'_>, data: Vec<Vec<u8>>) {
+    #[pyo3(signature = (data, priority = None))]
+    fn submit(
+        &self,
+        py: Python<'_>,
+        data: Vec<Vec<u8>>,
+        priority: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let priority = match priority {
+            None => None,
+            Some(p) => {
+                if !self.store.has_priorities() {
+                    return Err(PyValueError::new_err(
+                        "priority is only supported for Prioritised sampler",
+                    ));
+                }
+                if p.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err("priority must not be a bool"));
+                }
+                let val: f64 = p.extract()?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err(PyValueError::new_err("priority must be finite and >= 0"));
+                }
+                Some(val)
+            }
+        };
         let store = self.store.clone();
         py.detach(move || {
             let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-            store.submit_sync(&slices);
+            store.submit_sync_with_priority(&slices, priority);
         });
+        Ok(())
+    }
+
+    /// Queue priority updates for existing keys (Prioritised sampler only).
+    fn update_priorities(
+        &self,
+        keys: PyReadonlyArray1<'_, u64>,
+        priorities: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<()> {
+        if !self.store.has_priorities() {
+            return Err(PyRuntimeError::new_err(
+                "update_priorities is only supported for Prioritised sampler",
+            ));
+        }
+        let keys_vec = keys.to_vec()?;
+        let prios_vec = priorities.to_vec()?;
+        self.store
+            .update_priorities(keys_vec, prios_vec)
+            .map_err(PyValueError::new_err)
     }
 
     /// Reset the per-drainer timing histograms (memcpy, drain_round,
@@ -539,6 +638,31 @@ impl PyServer {
     }
 }
 
+fn resolve_headroom(
+    write_headroom: Option<i64>,
+    chunk_size: usize,
+    batch_size: usize,
+    ratio_spi: Option<f64>,
+) -> PyResult<usize> {
+    match write_headroom {
+        Some(wh) if wh <= 0 => Err(PyValueError::new_err("write_headroom must be > 0")),
+        Some(wh) => {
+            let wh = wh as usize;
+            if !wh.is_multiple_of(chunk_size) {
+                return Err(PyValueError::new_err(format!(
+                    "write_headroom ({wh}) must be a multiple of chunk_size ({chunk_size})"
+                )));
+            }
+            Ok(wh)
+        }
+        None => match ratio_spi {
+            Some(spi) => default_headroom_for_ratio(chunk_size, batch_size, spi)
+                .ok_or_else(|| PyValueError::new_err("computed write_headroom overflow")),
+            None => Ok(default_uniform_headroom(chunk_size, batch_size)),
+        },
+    }
+}
+
 fn validate_min_size(
     min_size: i64,
     sampler_cfg: &SamplerConfig,
@@ -552,7 +676,11 @@ fn validate_min_size(
         )));
     }
     let min_size = min_size as usize;
-    if matches!(sampler_cfg, SamplerConfig::Uniform { .. }) && min_size < batch_size {
+    if matches!(
+        sampler_cfg,
+        SamplerConfig::Uniform { .. } | SamplerConfig::Prioritised { .. }
+    ) && min_size < batch_size
+    {
         return Err(PyValueError::new_err(format!(
             "min_size_to_sample ({min_size}) must be >= batch_size ({batch_size})"
         )));

@@ -5,7 +5,7 @@ use std::time::Duration;
 use echo::array_spec::ArraySpec;
 use echo::metrics::Metrics;
 use echo::rate_limiter::Unconstrained;
-use echo::sampler::{default_uniform_headroom, Fifo, Uniform};
+use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Uniform};
 use echo::store::Store;
 
 fn make_store(batch_size: usize, num_batches: usize) -> Store<Fifo, Unconstrained> {
@@ -529,6 +529,130 @@ async fn test_uniform_multithreaded_stress_wrap_and_shutdown() {
         .unwrap();
 
     store.shutdown();
+    for p in producers {
+        tokio::time::timeout(Duration::from_secs(2), p)
+            .await
+            .expect("producer did not shut down cleanly")
+            .unwrap();
+    }
+    assert!(store.sample().is_none());
+}
+
+// === Prioritised Store & Stress Tests ===
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_prioritised_multithreaded_stress_updates_wrap_and_shutdown() {
+    let capacity = 32;
+    let batch_size = 8;
+    let chunk_size = 4; // headroom=8, R=40
+    let specs = vec![ArraySpec::new(vec![16], 1), ArraySpec::new(vec![8], 1)];
+    let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let sampler = Prioritised::new(
+        slot_bytes,
+        batch_size,
+        capacity,
+        chunk_size,
+        headroom,
+        0.6,
+        false,
+        Some(123),
+    );
+    let store = Arc::new(Store::new(specs, batch_size, capacity, sampler, Unconstrained, None));
+    assert!(store.has_priorities());
+
+    let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut producers = Vec::new();
+    for t in 0..4u64 {
+        let s = store.clone();
+        let seq = next_seq.clone();
+        producers.push(tokio::spawn(async move {
+            loop {
+                if s.is_shutdown() {
+                    break;
+                }
+                let id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (a, b) = encode_tagged(id);
+                let prio = if (id + t) % 5 == 0 {
+                    Some(0.0)
+                } else if id % 7 == 0 {
+                    Some(4.0)
+                } else {
+                    None
+                };
+                s.insert_with_priority(&[&a[..], &b[..]], prio).await;
+            }
+        }));
+    }
+
+    // Background thread pushes priority updates (including intentionally stale keys).
+    let updater_store = store.clone();
+    let updater = thread::spawn(move || {
+        let mut step = 0u64;
+        while !updater_store.is_shutdown() {
+            let stale_keys = vec![step.saturating_sub(100), step.saturating_sub(50)];
+            let _ = updater_store.update_priorities(stale_keys, vec![2.5, 0.5]);
+            step += 1;
+            thread::yield_now();
+        }
+    });
+
+    let consumer_store = store.clone();
+    let consumer = thread::spawn(move || {
+        for _ in 0..200 {
+            let view = consumer_store.sample().expect("sample before shutdown");
+            assert_eq!(view.count, batch_size);
+            let a = unsafe {
+                std::slice::from_raw_parts(view.arrays[0].0 as *const u8, view.arrays[0].1)
+            };
+            let b = unsafe {
+                std::slice::from_raw_parts(view.arrays[1].0 as *const u8, view.arrays[1].1)
+            };
+            let keys = view.keys.as_ref().expect("prioritised view must have keys");
+            let probs = view
+                .probabilities
+                .as_ref()
+                .expect("prioritised view must have probabilities");
+            let prios = view
+                .priorities
+                .as_ref()
+                .expect("prioritised view must have priorities");
+            assert_eq!(keys.len(), batch_size);
+            assert_eq!(probs.len(), batch_size);
+            assert_eq!(prios.len(), batch_size);
+            let mut unique = keys.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), batch_size, "batch keys must be distinct");
+
+            for i in 0..batch_size {
+                let a_slice = &a[i * 16..(i + 1) * 16];
+                let b_slice = &b[i * 8..(i + 1) * 8];
+                let seq = u64::from_le_bytes(a_slice[..8].try_into().unwrap());
+                let inv = u64::from_le_bytes(a_slice[8..].try_into().unwrap());
+                let chk = u64::from_le_bytes(b_slice.try_into().unwrap());
+                assert_eq!(inv, !seq, "torn read in array 0");
+                assert_eq!(chk, seq.wrapping_mul(0x9E37_79B9_7F4A_7C15), "torn read in array 1");
+                assert!(probs[i].is_finite() && probs[i] >= 0.0);
+                assert!(prios[i].is_finite() && prios[i] >= 0.0);
+            }
+
+            let new_prios: Vec<f64> = (0..batch_size)
+                .map(|i| ((i as f64) + 1.0) * 0.5)
+                .collect();
+            consumer_store
+                .update_priorities(keys.clone(), new_prios)
+                .unwrap();
+            assert!(consumer_store.size() <= capacity);
+        }
+    });
+
+    tokio::task::spawn_blocking(move || consumer.join().unwrap())
+        .await
+        .unwrap();
+
+    store.shutdown();
+    updater.join().unwrap();
     for p in producers {
         tokio::time::timeout(Duration::from_secs(2), p)
             .await

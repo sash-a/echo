@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use echo::rate_limiter::{RateLimiter, Unconstrained};
 use echo::ring_buf::RingBuffer;
-use echo::sampler::{default_uniform_headroom, Fifo, Sampler, Uniform};
+use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Sampler, Uniform};
 use echo::staging::PingPongStaging;
 use echo::store::{Claimed, Committed};
+use echo::sum_tree::SumTree;
 
 // === Claimed ===
 
@@ -304,4 +305,257 @@ fn test_uniform_safe_start_headroom_and_write_limit_wrap() {
     assert_eq!(claimed.write_limit(), 12);
     assert_eq!(uniform.live_size(&claimed, &committed), 8);
     assert!(v1.keys.unwrap().iter().all(|&k| (2..10).contains(&k)));
+}
+
+// === SumTree ===
+
+#[test]
+fn test_sum_tree_set_total_prefix_and_zero_leaves() {
+    // Non-power-of-two ring capacity exercises padding leaves.
+    let mut tree = SumTree::new(5);
+    assert_eq!(tree.total(), 0.0);
+    assert_eq!(tree.sample_prefix(0.0), None);
+
+    tree.set(0, 0.0);
+    tree.set(1, 2.0);
+    tree.set(2, 0.0);
+    tree.set(3, 3.0);
+    tree.set(4, 5.0);
+    assert!((tree.total() - 10.0).abs() < 1e-12);
+
+    assert_eq!(tree.sample_prefix(0.0), Some(1));
+    assert_eq!(tree.sample_prefix(1.999), Some(1));
+    assert_eq!(tree.sample_prefix(2.0), Some(3));
+    assert_eq!(tree.sample_prefix(4.999), Some(3));
+    assert_eq!(tree.sample_prefix(5.0), Some(4));
+    assert_eq!(tree.sample_prefix(9.999), Some(4));
+
+    // Zeroing all positive leaves brings total back to 0.0 and returns None.
+    tree.set(1, 0.0);
+    tree.set(3, 0.0);
+    tree.set(4, 0.0);
+    assert_eq!(tree.total(), 0.0);
+    assert_eq!(tree.sample_prefix(0.0), None);
+}
+
+#[test]
+fn test_sum_tree_rebuild_and_cancellation_stability() {
+    let mut tree = SumTree::new(4);
+    tree.set(0, 1e16);
+    tree.set(1, 1.0);
+    tree.set(0, 0.0);
+    // Pairwise parent sums avoid subtraction drift leaving a phantom zero root.
+    assert!((tree.total() - 1.0).abs() < 1e-12);
+    assert_eq!(tree.sample_prefix(0.5), Some(1));
+
+    // Explicit rebuild keeps exact total across many mutations (> rebuild_every).
+    for i in 0..1200 {
+        let slot = i % 4;
+        tree.set(slot, ((i % 7) + 1) as f64);
+    }
+    let before = tree.total();
+    tree.rebuild();
+    assert!((tree.total() - before).abs() < 1e-12);
+}
+
+// === Prioritised ===
+
+fn write_u32_slot(ring: &RingBuffer, slot: usize, val: u32) {
+    let bytes = val.to_le_bytes();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.slot_mut(slot, 0), 4) };
+}
+
+#[test]
+fn test_prioritised_proportions_metadata_determinism_and_sort_indices() {
+    let capacity = 8;
+    let batch_size = 4;
+    let chunk_size = 2;
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let ring_cap = capacity + headroom;
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+
+    let alpha = 0.7;
+    let prios: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 1.0, 1.0, 1.0, 1.0];
+    let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, false, Some(42));
+    assert!(p.has_priorities());
+    assert!(Fifo::new(batch_size)
+        .update_priorities(vec![0], vec![1.0])
+        .is_err());
+
+    for (pos, &pr) in prios.iter().enumerate() {
+        write_u32_slot(&ring, pos % ring_cap, pos as u32);
+        p.write_initial_priority(pos % ring_cap, Some(pr));
+    }
+    for chunk in 0..(capacity / chunk_size) {
+        committed.commit(chunk * chunk_size, chunk_size);
+    }
+
+    let weights: Vec<f64> = prios.iter().map(|&x| x.powf(alpha)).collect();
+    let total_w: f64 = weights.iter().sum();
+
+    let (view, wake) = p.sample(&ring, &claimed, &committed);
+    assert!(wake);
+    assert_eq!(view.count, batch_size);
+    let keys = view.keys.as_ref().unwrap();
+    let probs = view.probabilities.as_ref().unwrap();
+    let raw_p = view.priorities.as_ref().unwrap();
+
+    // Without-replacement uniqueness + order-independent base probabilities.
+    let mut unique = keys.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), batch_size);
+    for i in 0..batch_size {
+        let k = keys[i] as usize;
+        assert!((probs[i] - weights[k] / total_w).abs() < 1e-12);
+        assert!((raw_p[i] - prios[k]).abs() < 1e-12);
+    }
+
+    // Payload bytes must match drawn keys.
+    let bytes = unsafe { std::slice::from_raw_parts(view.arrays[0].0 as *const u8, view.arrays[0].1) };
+    let vals: Vec<u64> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+        .collect();
+    assert_eq!(&vals, keys);
+
+    // Determinism with same seed + sort_indices ascending order.
+    let p_same = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, false, Some(42));
+    let p_sort = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, true, Some(42));
+    for (pos, &pr) in prios.iter().enumerate() {
+        p_same.write_initial_priority(pos % ring_cap, Some(pr));
+        p_sort.write_initial_priority(pos % ring_cap, Some(pr));
+    }
+    let (v_same, _) = p_same.sample(&ring, &claimed, &committed);
+    assert_eq!(v_same.keys.as_ref().unwrap(), keys);
+    let (v_sort, _) = p_sort.sample(&ring, &claimed, &committed);
+    let ks = v_sort.keys.as_ref().unwrap();
+    let mut ks_sorted = ks.clone();
+    ks_sorted.sort_unstable();
+    assert_eq!(ks, &ks_sorted);
+}
+
+#[test]
+fn test_prioritised_alpha_zero_excludes_zero_priority_and_handles_fallback() {
+    let capacity = 8;
+    let batch_size = 4;
+    let chunk_size = 2;
+    let headroom = 4;
+    let ring_cap = capacity + headroom;
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+
+    // 4 positive slots (0..4) and 4 zero-weight slots (4..8) with alpha = 0.0.
+    let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, 0.0, false, Some(9));
+    for pos in 0..capacity {
+        write_u32_slot(&ring, pos % ring_cap, pos as u32);
+        let pr = if pos < 4 { 1.0 + pos as f64 } else { 0.0 };
+        p.write_initial_priority(pos % ring_cap, Some(pr));
+    }
+    for chunk in 0..(capacity / chunk_size) {
+        committed.commit(chunk * chunk_size, chunk_size);
+    }
+
+    // With alpha = 0.0, 0.0 priority MUST still map to weight 0.0 (never 0.0^0.0 = 1.0).
+    for _ in 0..20 {
+        let (v, _) = p.sample(&ring, &claimed, &committed);
+        let keys = v.keys.unwrap();
+        let probs = v.probabilities.unwrap();
+        assert!(keys.iter().all(|&k| k < 4), "zero-priority items must be excluded");
+        assert!(probs.iter().all(|&prob| (prob - 0.25).abs() < 1e-12));
+    }
+
+    // Drop to only 2 positive slots: remaining 2 come uniformly from unselected zero slots.
+    p.update_priorities(vec![0, 1], vec![0.0, 0.0]).unwrap();
+    let (mixed, _) = p.sample(&ring, &claimed, &committed);
+    let keys = mixed.keys.unwrap();
+    let probs = mixed.probabilities.unwrap();
+    let mut unique = keys.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), batch_size);
+    assert!(keys.contains(&2) && keys.contains(&3));
+    for i in 0..batch_size {
+        if keys[i] == 2 || keys[i] == 3 {
+            assert!((probs[i] - 0.5).abs() < 1e-12);
+        } else {
+            assert_eq!(probs[i], 0.0);
+        }
+    }
+
+    // All-zero fallback: uniform without replacement with prob = 1.0 / live.
+    p.update_priorities(vec![2, 3], vec![0.0, 0.0]).unwrap();
+    let (all_zero, _) = p.sample(&ring, &claimed, &committed);
+    let zkeys = all_zero.keys.unwrap();
+    let zprobs = all_zero.probabilities.unwrap();
+    let mut zuniq = zkeys.clone();
+    zuniq.sort_unstable();
+    zuniq.dedup();
+    assert_eq!(zuniq.len(), batch_size);
+    assert!(zprobs.iter().all(|&prob| (prob - 1.0 / 8.0).abs() < 1e-12));
+}
+
+#[test]
+fn test_prioritised_update_drained_before_new_default_and_ignores_stale_keys() {
+    let capacity = 8;
+    let batch_size = 2;
+    let chunk_size = 2;
+    let headroom = 2;
+    let ring_cap = capacity + headroom;
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+
+    let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, 1.0, true, Some(5));
+
+    // Batch 0..8: omitted priorities default to initial max_priority = 1.0.
+    for pos in 0..8 {
+        write_u32_slot(&ring, pos % ring_cap, pos as u32);
+        p.write_initial_priority(pos % ring_cap, None);
+    }
+    for chunk in 0..4 {
+        committed.commit(chunk * 2, 2);
+    }
+    let (v0, _) = p.sample(&ring, &claimed, &committed);
+    assert!(v0.priorities.unwrap().iter().all(|&x| (x - 1.0).abs() < 1e-12));
+
+    // Queue update raising key 2 to 9.0, AND commit new items 8..10 with priority=None.
+    // Because updates drain BEFORE ingestion, items 8 and 9 must inherit max_priority = 9.0!
+    // Evicted keys 0 and 1 (after safe_start advances to 2) must be silently ignored.
+    p.update_priorities(vec![0, 1, 2], vec![99.0, 99.0, 9.0]).unwrap();
+    for pos in 8..10 {
+        write_u32_slot(&ring, pos % ring_cap, pos as u32);
+        p.write_initial_priority(pos % ring_cap, None);
+    }
+    committed.commit(8, 2);
+
+    // Trigger sync and sample until keys 2, 8, and 9 are all observed.
+    let mut seen_high = std::collections::HashSet::new();
+    for _ in 0..30 {
+        let (v1, _) = p.sample(&ring, &claimed, &committed);
+        let keys = v1.keys.unwrap();
+        let prios = v1.priorities.unwrap();
+        assert!(keys.iter().all(|&k| (2..10).contains(&k)));
+        for (&k, &pr) in keys.iter().zip(prios.iter()) {
+            if k == 2 || k == 8 || k == 9 {
+                assert!((pr - 9.0).abs() < 1e-12, "key {k} got priority {pr}, expected 9.0");
+                seen_high.insert(k);
+            } else {
+                assert!((pr - 1.0).abs() < 1e-12, "key {k} got priority {pr}, expected 1.0");
+            }
+        }
+        if seen_high.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(seen_high.len(), 3, "expected to observe keys 2, 8, and 9");
+
+    // Invalid update_priorities calls are rejected cleanly.
+    assert!(p.update_priorities(vec![2], vec![1.0, 2.0]).is_err());
+    assert!(p.update_priorities(vec![2], vec![-0.1]).is_err());
+    assert!(p.update_priorities(vec![2], vec![f64::NAN]).is_err());
+    assert!(p.update_priorities(vec![2], vec![f64::INFINITY]).is_err());
 }
