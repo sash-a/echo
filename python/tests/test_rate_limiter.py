@@ -314,6 +314,9 @@ class TestRateLimiterValidation:
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(2.0, 8, 7.9)},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(1.0, 8, math.nan)},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(1.0, 8, math.inf)},
+            # SampleToInsertRatio bounds overflowing to +/-inf.
+            {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(2e307, 16, 8e307)},
+            {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(1e307, 16, 4e307)},
             # SampleToInsertRatio invalid min_size_to_sample.
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(1.0, 2, 4.0)},
             {"batch_size": 8, "capacity": 16, "chunk_size": 4, "sampler": Uniform(), "rate_limiter": SampleToInsertRatio(1.0, 6, 8.0)},

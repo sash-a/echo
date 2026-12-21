@@ -94,13 +94,11 @@ impl Claimed {
         loop {
             let claimed = self.claimed.load(Ordering::Relaxed);
             let write_limit = self.write_limit.load(Ordering::Acquire);
-            if claimed >= write_limit {
-                if let Some(m) = metrics {
-                    m.record_reservation_retries(retries);
-                }
-                return None;
-            }
-            let max_allowance = allowance_for(claimed);
+            let max_allowance = if claimed >= write_limit {
+                0
+            } else {
+                allowance_for(claimed)
+            };
             if max_allowance == 0 {
                 if let Some(m) = metrics {
                     m.record_reservation_retries(retries);

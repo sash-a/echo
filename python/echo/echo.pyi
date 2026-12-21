@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+
 class TcpTransport:
     def __init__(self, port: int, num_threads: int = 8) -> None: ...
 

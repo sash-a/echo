@@ -80,11 +80,17 @@ impl RatioLimiter {
             "error_buffer must be finite and >= 0"
         );
         let center = (min_size_to_sample as f64) * samples_per_insert;
+        let min_diff = center - error_buffer;
+        let max_diff = center + error_buffer;
+        assert!(
+            center.is_finite() && min_diff.is_finite() && max_diff.is_finite(),
+            "rate limiter bounds overflowed to non-finite values"
+        );
         Self {
             samples_per_insert,
             min_size_to_sample,
-            min_diff: center - error_buffer,
-            max_diff: center + error_buffer,
+            min_diff,
+            max_diff,
             samples: CachePadded::new(AtomicUsize::new(0)),
         }
     }
@@ -96,7 +102,8 @@ impl RateLimiter for RatioLimiter {
         if self.max_diff.is_infinite() {
             return usize::MAX;
         }
-        // SeqCst pairs with `on_sample` and `producer_waiters` in `wait_for_space`.
+        // SeqCst pairs with `on_sample` and `producer_waiters` (set in
+        // `wait_for_space`, checked in `maybe_wake_producers`).
         let samples = self.samples.load(Ordering::SeqCst);
         let raw = ((samples as f64) + self.max_diff) / self.samples_per_insert;
         let mut max_inserts = if raw.is_nan() || raw <= 0.0 {
@@ -106,11 +113,11 @@ impl RateLimiter for RatioLimiter {
         } else {
             raw.floor() as usize
         };
-        // Step back if floating-point rounding pushes `max_inserts` past `max_diff`.
+        // Step back by one representable f64 ULP if rounding overshoots `max_diff`.
         while max_inserts > 0
             && (max_inserts as f64) * self.samples_per_insert - (samples as f64) > self.max_diff
         {
-            max_inserts -= 1;
+            max_inserts = (max_inserts as f64).next_down().max(0.0) as usize;
         }
         max_inserts.saturating_sub(claimed)
     }
@@ -129,7 +136,10 @@ impl RateLimiter for RatioLimiter {
 
     #[inline]
     fn on_sample(&self, count: usize) -> bool {
+        if self.max_diff.is_infinite() {
+            return false;
+        }
         self.samples.fetch_add(count, Ordering::SeqCst);
-        !self.max_diff.is_infinite()
+        true
     }
 }

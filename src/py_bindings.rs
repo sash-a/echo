@@ -546,17 +546,12 @@ fn validate_min_size(
     chunk_size: usize,
     capacity: usize,
 ) -> PyResult<usize> {
-    if min_size < 0 {
+    if min_size < 0 || (min_size as usize) < chunk_size {
         return Err(PyValueError::new_err(format!(
             "min_size_to_sample ({min_size}) must be >= chunk_size ({chunk_size})"
         )));
     }
     let min_size = min_size as usize;
-    if min_size < chunk_size {
-        return Err(PyValueError::new_err(format!(
-            "min_size_to_sample ({min_size}) must be >= chunk_size ({chunk_size})"
-        )));
-    }
     if matches!(sampler_cfg, SamplerConfig::Uniform { .. }) && min_size < batch_size {
         return Err(PyValueError::new_err(format!(
             "min_size_to_sample ({min_size}) must be >= batch_size ({batch_size})"
@@ -602,6 +597,14 @@ fn validate_rate_limiter(
                 return Err(PyValueError::new_err(format!(
                     "error_buffer ({error_buffer}) must be finite and >= max(batch_size, chunk_size * samples_per_insert) ({min_error_buffer})"
                 )));
+            }
+            let center = (min_size as f64) * samples_per_insert;
+            let min_diff = center - error_buffer;
+            let max_diff = center + error_buffer;
+            if !center.is_finite() || !min_diff.is_finite() || !max_diff.is_finite() {
+                return Err(PyValueError::new_err(
+                    "samples_per_insert and error_buffer overflow rate limiter bounds",
+                ));
             }
             Ok((
                 Some(RatioLimiter::sample_to_insert_ratio(
