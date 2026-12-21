@@ -5,7 +5,8 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, DrainerPool, TransportHandle, TransportQueueItem};
 use echo::metrics::Metrics;
-use echo::selector::{FifoRemover, FifoSampler};
+use echo::rate_limiter::Unconstrained;
+use echo::sampler::Fifo;
 use echo::store::Store;
 use tokio::sync::Notify;
 
@@ -19,7 +20,7 @@ fn make_transport(capacity: usize) -> (TransportHandle, Arc<ArrayQueue<Vec<u8>>>
     (handle, free_pool)
 }
 
-fn make_store_and_sizes() -> (Arc<Store>, Vec<usize>) {
+fn make_store_and_sizes() -> (Arc<Store<Fifo, Unconstrained>>, Vec<usize>) {
     let specs = vec![ArraySpec::new(vec![2], 1)];
     let batch_size = 4;
     let num_batches = 4;
@@ -27,15 +28,16 @@ fn make_store_and_sizes() -> (Arc<Store>, Vec<usize>) {
     let store = Arc::new(Store::new(
         specs.clone(),
         batch_size,
-        num_batches,
-        Box::new(FifoSampler::new(batch_size, capacity)),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(batch_size),
+        Unconstrained,
+        None,
     ));
     let array_sizes: Vec<usize> = specs.iter().map(|s| s.num_bytes()).collect();
     (store, array_sizes)
 }
 
-fn make_store() -> Arc<Store> {
+fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
     make_store_and_sizes().0
 }
 
@@ -185,13 +187,10 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
     let store = Arc::new(Store::new(
         specs.clone(),
         batch_size,
-        num_batches,
-        Box::new(FifoSampler::with_metrics(
-            batch_size,
-            capacity,
-            Some(metrics.clone()),
-        )),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(batch_size),
+        Unconstrained,
+        Some(metrics.clone()),
     ));
     let array_sizes: Vec<usize> = specs.iter().map(|s| s.num_bytes()).collect();
 
@@ -210,6 +209,7 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
     let _ = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
 
     assert_eq!(metrics.notify_count(), 1);
+    assert_eq!(metrics.samples_inserted_total(), batch_size as u64);
     let _ = store.try_sample().expect("batch should be ready");
 }
 

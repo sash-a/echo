@@ -21,9 +21,10 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, TransportHandle, TransportQueueItem};
 use echo::metrics::Metrics;
-use echo::ring_buf::PytreeRingBuf;
-use echo::selector::{FifoRemover, FifoSampler, Sampler};
-use echo::store::Store;
+use echo::rate_limiter::Unconstrained;
+use echo::ring_buf::RingBuffer;
+use echo::sampler::{Fifo, Sampler};
+use echo::store::{Claimed, Committed, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
@@ -119,23 +120,20 @@ fn array_sizes(specs: &[ArraySpec]) -> Vec<usize> {
     specs.iter().map(ArraySpec::num_bytes).collect()
 }
 
-/// Built the way `PyServer::new` builds it, sampler metrics included.
+/// Built the way `PyServer::new` builds it, metrics included.
 fn make_store(
     specs: Vec<ArraySpec>,
     batch_size: usize,
     num_buffers: usize,
     metrics: &Arc<Metrics>,
-) -> Arc<Store> {
+) -> Arc<Store<Fifo, Unconstrained>> {
     Arc::new(Store::new(
         specs,
         batch_size,
-        num_buffers,
-        Box::new(FifoSampler::with_metrics(
-            batch_size,
-            batch_size * num_buffers,
-            Some(metrics.clone()),
-        )),
-        Box::new(FifoRemover::new()),
+        batch_size * num_buffers,
+        Fifo::new(batch_size),
+        Unconstrained,
+        Some(metrics.clone()),
     ))
 }
 
@@ -163,7 +161,7 @@ fn runtime() -> Runtime {
 }
 
 /// The floor under `insert_batch`: the same per-slot, per-array copies into a
-/// `PytreeRingBuf`, with no reservation, commit or metrics. The gap between
+/// `RingBuffer`, with no reservation, commit or metrics. The gap between
 /// this group and `insert_batch` is what the synchronisation costs.
 fn bench_memcpy(c: &mut Criterion) {
     let mut group = c.benchmark_group("memcpy");
@@ -171,7 +169,7 @@ fn bench_memcpy(c: &mut Criterion) {
     for (name, dims) in pytrees() {
         let sizes = array_sizes(&to_specs(&dims));
         let payload: usize = sizes.iter().sum();
-        let ring = PytreeRingBuf::new(sizes.clone(), CAPACITY, BATCH_SIZE);
+        let ring = RingBuffer::new(sizes.clone(), CAPACITY);
         let samples = make_samples(payload, BATCH_SIZE);
         // Advance through the ring as the store does, so both touch the same
         // amount of memory.
@@ -267,23 +265,26 @@ fn bench_reservation(c: &mut Criterion) {
     group.finish();
 }
 
-/// `FifoSampler` alone: commit one batch `chunk` positions at a time, then
-/// select it. The baseline any other `Sampler` gets compared against.
+/// `Fifo` alone: commit one batch `chunk` positions at a time, then sample
+/// and release it. The baseline any other `Sampler` gets compared against.
 fn bench_fifo_sampler(c: &mut Criterion) {
     let mut group = c.benchmark_group("fifo_sampler");
 
     group.throughput(Throughput::Elements(BATCH_SIZE as u64));
     for chunk in CHUNKS {
-        let sampler = FifoSampler::with_metrics(BATCH_SIZE, CAPACITY, Some(Metrics::new(1)));
+        let ring = RingBuffer::new(vec![1], CAPACITY);
+        let claimed = Claimed::new(CAPACITY, BATCH_SIZE, CAPACITY);
+        let committed = Committed::new(BATCH_SIZE, CAPACITY);
+        let sampler = Fifo::new(BATCH_SIZE);
         let mut pos = 0;
 
         group.bench_function(BenchmarkId::from_parameter(chunk), |b| {
             b.iter(|| {
                 for start in (pos..pos + BATCH_SIZE).step_by(chunk) {
-                    sampler.commit_batch(start, chunk);
+                    committed.commit(start, chunk);
                 }
-                // The batch is complete, so select returns without waiting.
-                black_box(sampler.select(BATCH_SIZE));
+                black_box(sampler.sample(&ring, &claimed, &committed));
+                sampler.release_previous(&claimed);
                 pos += BATCH_SIZE;
             });
         });

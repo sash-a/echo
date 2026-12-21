@@ -5,8 +5,9 @@ pub mod host_pinning;
 pub mod ingress;
 pub mod metrics;
 mod py_bindings;
+pub mod rate_limiter;
 pub mod ring_buf;
-pub mod selector;
+pub mod sampler;
 pub mod store;
 pub mod transport;
 

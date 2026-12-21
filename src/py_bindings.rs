@@ -13,8 +13,9 @@ use pyo3::prelude::*;
 use crate::array_spec::ArraySpec;
 use crate::ingress::DrainerPool;
 use crate::metrics::Metrics;
-use crate::selector::{FifoRemover, FifoSampler};
-use crate::store::Store;
+use crate::rate_limiter::Unconstrained;
+use crate::sampler::Fifo;
+use crate::store::{Store, StoreOps};
 use crate::transport::{self, TcpTransport};
 
 #[pyclass(name = "TcpTransport", frozen)]
@@ -90,7 +91,7 @@ type SampleOut<'py> = (Vec<Bound<'py, PyArray1<u8>>>, Py<PySampleInfo>);
 
 #[pyclass(name = "_Server")]
 pub struct PyServer {
-    store: Arc<Store>,
+    store: Arc<dyn StoreOps>,
     drainer_pool: Option<Arc<DrainerPool>>,
     transport: Option<Box<dyn transport::Transport>>,
     metrics: Arc<Metrics>,
@@ -130,29 +131,22 @@ impl PyServer {
         let mut store = Store::new(
             specs,
             batch_size,
-            num_buffers,
-            Box::new(FifoSampler::with_metrics(
-                batch_size,
-                capacity,
-                Some(metrics.clone()),
-            )),
-            Box::new(FifoRemover::new()),
+            capacity,
+            Fifo::new(batch_size),
+            Unconstrained,
+            Some(metrics.clone()),
         );
 
-        // The guarantee: if this constructor returns, every ring buffer is
-        // registered. Anything short of that raises, so a workload can never be
-        // measured against a pinning path that silently did nothing.
+        // If this constructor returns, every DMA buffer is registered.
         if pin_host_memory {
-            // Holding the GIL across a CUDA call would also let echo deadlock
-            // against a thread that holds a CUDA lock and wants the GIL.
+            // Release the GIL across CUDA calls to avoid lock-order deadlocks.
             let roots = cuda_vendor_roots(py);
             py.detach(|| store.pin_host_memory(&roots))
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         }
         let store = Arc::new(store);
 
-        // Drainer pool + transport are only needed when there's a network
-        // transport; in-process submit() skips both and writes directly.
+        // Drainer pool + transport are only needed when a transport is configured.
         let (drainer_pool, boxed_transport) = match transport {
             Some(t) => {
                 let pool = Arc::new(DrainerPool::new(
@@ -177,6 +171,7 @@ impl PyServer {
             }
             None => (None, None),
         };
+        let store: Arc<dyn StoreOps> = store;
 
         Ok(Self {
             store,
@@ -252,7 +247,7 @@ impl PyServer {
         let store = self.store.clone();
         py.detach(move || {
             let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-            store.insert_sync(&slices);
+            store.submit_sync(&slices);
         });
     }
 
