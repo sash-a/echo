@@ -459,13 +459,22 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         view
     }
 
+    #[inline]
+    fn insert_allowance(&self) -> usize {
+        if L::IS_UNCONSTRAINED {
+            usize::MAX
+        } else {
+            self.rate_limiter.insert_allowance(self.claimed.claimed())
+        }
+    }
+
     /// Async insert. Awaits on `space_available` when blocked and returns on shutdown.
     pub async fn insert(&self, arrays: &[&[u8]]) {
         loop {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.rate_limiter.insert_allowance(self.claimed.claimed());
+            let allowance = self.insert_allowance();
             let Some((pos, _n)) = self.claimed.try_claim(1, allowance, None) else {
                 if !self.wait_for_space().await {
                     return;
@@ -483,7 +492,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.rate_limiter.insert_allowance(self.claimed.claimed());
+            let allowance = self.insert_allowance();
             let Some((pos, _n)) = self.claimed.try_claim(1, allowance, None) else {
                 std::hint::spin_loop();
                 continue;
@@ -508,7 +517,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.rate_limiter.insert_allowance(self.claimed.claimed());
+            let allowance = self.insert_allowance();
             let Some((start, n)) =
                 self.claimed
                     .try_claim(samples.len() - done, allowance, metrics)
@@ -541,6 +550,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 }
                 m.record_samples_inserted(n as u64);
             }
+            // Single fetch_add for all n commits (same batch by construction).
             if self.committed.commit(start, n).is_some() {
                 self.maybe_notify_consumer();
             }

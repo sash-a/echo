@@ -33,7 +33,6 @@ type Sample = Vec<u8>;
 /// One entry in a per-connection SPSC queue. Its `Drop` returns `data` to
 /// the connection's free pool so buffers cycle without per-message alloc.
 pub struct TransportQueueItem {
-    // One aggregated insert_batch for everything popped this round.
     #[cfg(feature = "detailed-metrics")]
     pub pushed_at: Instant,
     pub data: Sample,
@@ -43,8 +42,7 @@ pub struct TransportQueueItem {
 impl TransportQueueItem {
     pub fn new(data: Sample, free_pool: Arc<ArrayQueue<Vec<u8>>>) -> Self {
         Self {
-            // One aggregated insert_batch for everything popped this round.
-    #[cfg(feature = "detailed-metrics")]
+            #[cfg(feature = "detailed-metrics")]
             pushed_at: Instant::now(),
             data,
             free_pool,
@@ -238,7 +236,6 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
     metrics: &crate::metrics::DrainerMetrics,
     round_counter: usize,
 ) -> bool {
-    // One aggregated insert_batch for everything popped this round.
     #[cfg(feature = "detailed-metrics")]
     let round_start = Instant::now();
 
@@ -297,7 +294,6 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
         .insert_batch(&slices, array_sizes, Some(metrics))
         .await;
 
-    // One aggregated insert_batch for everything popped this round.
     #[cfg(feature = "detailed-metrics")]
     metrics.record_drain_round_ns(round_start.elapsed().as_nanos() as u64);
 
