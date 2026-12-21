@@ -7,6 +7,7 @@ import optree
 from echo.echo import (
     Fifo,
     MinSize,
+    Prioritised,
     SampleInfo,
     SampleToInsertRatio,
     TcpTransport,
@@ -40,14 +41,16 @@ class Server:
         pin_host_memory: CUDA-page-lock the sampler's DMA source buffers so a
             downstream H2D copy is a real DMA transfer instead of a staging
             copy (ring buffers for ``Fifo``; the two ping-pong staging buffers,
-            ``2 * batch_size * bytes_per_sample``, for ``Uniform``).
+            ``2 * batch_size * bytes_per_sample``, for ``Uniform`` and
+            ``Prioritised``).
         capacity: Logical item capacity (mutually exclusive with ``num_buffers``)
         chunk_size: Claim/commit chunk size (defaults to ``batch_size`` for
-            ``Fifo``, ``min(64, batch_size)`` for ``Uniform``)
+            ``Fifo``, ``min(64, batch_size)`` for ``Uniform`` and ``Prioritised``)
         write_headroom: Extra ring slots beyond ``capacity`` for concurrent
-            writes (``Uniform`` only; must be a positive multiple of ``chunk_size``)
-        sampler: Sampling strategy (``Fifo()`` or ``Uniform(...)``; defaults to
-            ``Fifo()``)
+            writes (``Uniform`` and ``Prioritised`` only; must be a positive
+            multiple of ``chunk_size``)
+        sampler: Sampling strategy (``Fifo()``, ``Uniform(...)``, or
+            ``Prioritised(...)``; defaults to ``Fifo()``)
         rate_limiter: Optional flow-control policy (``MinSize(...)`` or
             ``SampleToInsertRatio(...)``; defaults to unconstrained)
 
@@ -59,7 +62,7 @@ class Server:
 
     Lifetime: the numpy arrays returned by ``sample()`` are views into
     Rust-owned memory (ring buffers for ``Fifo``, ping-pong staging buffers for
-    ``Uniform``). They are invalidated as soon as the next batch reuses those
+    ``Uniform`` and ``Prioritised``). They are invalidated as soon as the next batch reuses those
     buffers, and the memory is freed when this Server is garbage-collected.
     Don't keep references to a batch beyond the next sample() call without
     ``np.copy``, and don't drop the Server while you still hold sample arrays.
@@ -77,7 +80,7 @@ class Server:
         capacity: int | None = None,
         chunk_size: int | None = None,
         write_headroom: int | None = None,
-        sampler: Fifo | Uniform | None = None,
+        sampler: Fifo | Uniform | Prioritised | None = None,
         rate_limiter: MinSize | SampleToInsertRatio | None = None,
     ):
         leaves, self._treedef = optree.tree_flatten(example)
@@ -154,10 +157,52 @@ class Server:
                 )
             yield sample
 
-    def submit(self, data: Any) -> None:
-        """Submit a single sample directly to the store (in-process / tests)."""
+    def submit(self, data: Any, priority: float | None = None) -> None:
+        """Submit a single sample directly to the store (in-process / tests).
+
+        Args:
+            data: Single transition pytree matching ``example``.
+            priority: Optional initial non-negative finite priority
+                (``Prioritised`` only; defaults to the highest priority seen so
+                far, starting at 1.0).
+        """
         leaves, _ = optree.tree_flatten(data)
-        self._server.submit([leaf.tobytes() for leaf in leaves])
+        self._server.submit([leaf.tobytes() for leaf in leaves], priority=priority)
+
+    def update_priorities(self, keys: Any, priorities: Any) -> None:
+        """Queue updated priorities for previously sampled ``keys``.
+
+        Safe to call from any thread; applied before the next ``sample()``.
+        Keys whose slots have already been overwritten are silently ignored.
+
+        Raises:
+            RuntimeError: If the server is not configured with ``Prioritised``.
+            ValueError: If inputs are not 1-D, lengths differ, or priorities
+                are negative, ``NaN``, or infinite.
+        """
+        if not self._server.has_priorities():
+            raise RuntimeError(
+                "update_priorities is only supported for Prioritised sampler"
+            )
+        keys_arr = np.asarray(keys)
+        priorities_arr = np.asarray(priorities)
+        if keys_arr.ndim != 1 or priorities_arr.ndim != 1:
+            raise ValueError("keys and priorities must be 1-D arrays")
+        if keys_arr.shape[0] != priorities_arr.shape[0]:
+            raise ValueError("keys and priorities must have the same length")
+        if keys_arr.dtype == np.bool_ or priorities_arr.dtype == np.bool_:
+            raise ValueError("keys and priorities must not be boolean arrays")
+        if keys_arr.size == 0:
+            return
+        if not np.issubdtype(keys_arr.dtype, np.integer):
+            raise ValueError("keys must have an integer dtype")
+        if np.issubdtype(keys_arr.dtype, np.signedinteger) and np.any(keys_arr < 0):
+            raise ValueError("keys must be non-negative integers")
+        if np.issubdtype(priorities_arr.dtype, np.complexfloating):
+            raise ValueError("priorities must be real numbers")
+        keys_u64 = np.ascontiguousarray(keys_arr, dtype=np.uint64)
+        priorities_f64 = np.ascontiguousarray(priorities_arr, dtype=np.float64)
+        self._server.update_priorities(keys_u64, priorities_f64)
 
     def close(self) -> None:
         """Signal shutdown, causing sample() to return None."""

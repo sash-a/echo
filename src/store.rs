@@ -382,6 +382,20 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         self.sampler.live_size(&self.claimed, &self.committed)
     }
 
+    /// Whether the sampler accepts per-sample priorities.
+    pub fn has_priorities(&self) -> bool {
+        self.sampler.has_priorities()
+    }
+
+    /// Queue priority updates for existing keys (supported on `Prioritised` only).
+    pub fn update_priorities(
+        &self,
+        keys: Vec<u64>,
+        priorities: Vec<f64>,
+    ) -> Result<(), &'static str> {
+        self.sampler.update_priorities(keys, priorities)
+    }
+
     #[inline]
     fn is_sample_ready(&self) -> bool {
         if !self.sampler.is_ready(&self.claimed, &self.committed) {
@@ -445,7 +459,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     }
 
     #[inline]
-    fn write_single_slot(&self, pos: usize, arrays: &[&[u8]]) {
+    fn write_single_slot(&self, pos: usize, arrays: &[&[u8]], priority: Option<f64>) {
         let slot = pos % self.claimed.ring_capacity();
         for (i, &data) in arrays.iter().enumerate() {
             debug_assert_eq!(data.len(), self.specs[i].num_bytes());
@@ -454,7 +468,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             }
         }
-        self.sampler.write_initial_priority(slot, None);
+        self.sampler.write_initial_priority(slot, priority);
         if self.committed.commit(pos, 1).is_some() {
             self.maybe_notify_consumer();
         }
@@ -489,6 +503,11 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
 
     /// Async insert. Awaits on `space_available` when blocked and returns on shutdown.
     pub async fn insert(&self, arrays: &[&[u8]]) {
+        self.insert_with_priority(arrays, None).await;
+    }
+
+    /// Async insert with an optional initial priority (published by chunk commit).
+    pub async fn insert_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
         loop {
             if self.is_shutdown() {
                 return;
@@ -502,13 +521,18 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 }
                 continue;
             };
-            self.write_single_slot(pos, arrays);
+            self.write_single_slot(pos, arrays, priority);
             return;
         }
     }
 
     /// Synchronous insert. Spins when blocked and returns on shutdown.
     pub fn insert_sync(&self, arrays: &[&[u8]]) {
+        self.insert_sync_with_priority(arrays, None);
+    }
+
+    /// Synchronous insert with an optional initial priority (published by chunk commit).
+    pub fn insert_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
         loop {
             if self.is_shutdown() {
                 return;
@@ -520,7 +544,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 std::hint::spin_loop();
                 continue;
             };
-            self.write_single_slot(pos, arrays);
+            self.write_single_slot(pos, arrays, priority);
             return;
         }
     }
@@ -628,8 +652,14 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
 /// Object-safe seam over monomorphised `Store<S, L>` for `PyServer`.
 pub trait StoreOps: Send + Sync {
     fn size(&self) -> usize;
+    fn has_priorities(&self) -> bool;
     fn sample(&self) -> Option<ConsumerView>;
-    fn submit_sync(&self, arrays: &[&[u8]]);
+    fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>);
+    fn update_priorities(
+        &self,
+        keys: Vec<u64>,
+        priorities: Vec<f64>,
+    ) -> Result<(), &'static str>;
     fn shutdown(&self);
 }
 
@@ -638,12 +668,24 @@ impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
         Store::size(self)
     }
 
+    fn has_priorities(&self) -> bool {
+        Store::has_priorities(self)
+    }
+
     fn sample(&self) -> Option<ConsumerView> {
         Store::sample(self)
     }
 
-    fn submit_sync(&self, arrays: &[&[u8]]) {
-        Store::insert_sync(self, arrays);
+    fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
+        Store::insert_sync_with_priority(self, arrays, priority);
+    }
+
+    fn update_priorities(
+        &self,
+        keys: Vec<u64>,
+        priorities: Vec<f64>,
+    ) -> Result<(), &'static str> {
+        Store::update_priorities(self, keys, priorities)
     }
 
     fn shutdown(&self) {
