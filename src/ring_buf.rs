@@ -1,6 +1,6 @@
 //! Raw ring buffer backing store for pytree samples.
 //!
-//! NOT thread-safe on its own. `PytreeRingBuf` uses `UnsafeCell` for
+//! NOT thread-safe on its own. `RingBuffer` uses `UnsafeCell` for
 //! interior mutability and exposes unsynchronized read/write primitives
 //! (`slot_mut`, `slot_ref`, `range_ptr`). Concurrent access is only sound
 //! when the caller enforces disjointness — e.g. the `Store` partitions
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::host_pinning::{self, CudaApi, PinError, Region};
 
-pub struct PytreeRingBuf {
+pub struct RingBuffer {
     /// One contiguous buffer per array in the flattened pytree.
     buffers: Vec<UnsafeCell<Vec<u8>>>,
     /// Bytes per slot for each array.
@@ -27,17 +27,11 @@ pub struct PytreeRingBuf {
     pinned_with: Option<CudaApi>,
 }
 
-impl PytreeRingBuf {
-    /// Create a new ring buffer.
-    /// Panics if capacity is zero, capacity % batch_size != 0, or slot_bytes is empty.
-    pub fn new(slot_bytes: Vec<usize>, capacity: usize, batch_size: usize) -> Self {
+impl RingBuffer {
+    /// Create a new ring buffer with `capacity` slots.
+    /// Panics if `capacity == 0` or `slot_bytes` is empty.
+    pub fn new(slot_bytes: Vec<usize>, capacity: usize) -> Self {
         assert!(capacity > 0, "capacity must be > 0");
-        assert!(
-            capacity.is_multiple_of(batch_size),
-            "capacity ({}) must be a multiple of batch_size ({})",
-            capacity,
-            batch_size
-        );
         assert!(!slot_bytes.is_empty(), "slot_bytes must not be empty");
 
         let buffers: Vec<UnsafeCell<Vec<u8>>> = slot_bytes
@@ -92,6 +86,10 @@ impl PytreeRingBuf {
             .collect()
     }
 
+    pub fn slot_bytes(&self) -> &[usize] {
+        &self.slot_bytes
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -141,7 +139,7 @@ impl PytreeRingBuf {
 
     /// Raw pointer + byte length for a contiguous range of slots in one array.
     /// Used to construct zero-copy ConsumerView.
-    /// start + count must not wrap (guaranteed when capacity % batch_size == 0).
+    /// start + count must not wrap.
     pub fn range_ptr(&self, array_idx: usize, start: usize, count: usize) -> (usize, usize) {
         debug_assert!(
             start + count <= self.capacity,
@@ -156,15 +154,15 @@ impl PytreeRingBuf {
     }
 }
 
-// Safety: PytreeRingBuf uses UnsafeCell for interior mutability.
+// Safety: RingBuffer uses UnsafeCell for interior mutability.
 // The Store guarantees that concurrent writers access disjoint slots,
 // and the consumer only reads after writers have finished.
-unsafe impl Sync for PytreeRingBuf {}
+unsafe impl Sync for RingBuffer {}
 
 // Safety: All data is heap-allocated and owned; transfer between threads is safe.
-unsafe impl Send for PytreeRingBuf {}
+unsafe impl Send for RingBuffer {}
 
-impl Drop for PytreeRingBuf {
+impl Drop for RingBuffer {
     fn drop(&mut self) {
         let Some(api) = self.pinned_with else {
             return;

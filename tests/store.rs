@@ -4,18 +4,20 @@ use std::time::Duration;
 
 use echo::array_spec::ArraySpec;
 use echo::metrics::Metrics;
-use echo::selector::{FifoRemover, FifoSampler};
+use echo::rate_limiter::Unconstrained;
+use echo::sampler::Fifo;
 use echo::store::Store;
 
-fn make_store(batch_size: usize, num_batches: usize) -> Store {
+fn make_store(batch_size: usize, num_batches: usize) -> Store<Fifo, Unconstrained> {
     let specs = vec![ArraySpec::new(vec![2], 1)]; // 2 bytes per sample
     let capacity = batch_size * num_batches;
     Store::new(
         specs,
         batch_size,
-        num_batches,
-        Box::new(FifoSampler::new(batch_size, capacity)),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(batch_size),
+        Unconstrained,
+        None,
     )
 }
 
@@ -43,9 +45,10 @@ fn test_multi_array() {
     let store = Store::new(
         specs,
         2,
-        2,
-        Box::new(FifoSampler::new(2, capacity)),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(2),
+        Unconstrained,
+        None,
     );
 
     store.insert_sync(&[&[0x01, 0x02], &[0x10, 0x20, 0x30]]);
@@ -153,8 +156,8 @@ fn test_backpressure() {
 }
 
 #[test]
-#[should_panic(expected = "num_batches must be >= 2")]
-fn test_num_batches_minimum() {
+#[should_panic(expected = "capacity (2) must be >= 2 * chunk_size (4)")]
+fn test_capacity_minimum() {
     make_store(2, 1);
 }
 
@@ -310,4 +313,46 @@ fn test_concurrent_insert_data_integrity() {
     all_values.sort();
     let expected: Vec<(u8, u8)> = (0u8..12).map(|i| (i, i + 100)).collect();
     assert_eq!(all_values, expected);
+}
+
+#[test]
+fn test_shutdown_unblocks_insert_sync() {
+    let store = Arc::new(make_store(2, 2)); // capacity=4
+    for _ in 0..4 {
+        store.insert_sync(&[&[1, 2]]);
+    }
+
+    let s = store.clone();
+    let handle = thread::spawn(move || s.insert_sync(&[&[9, 9]]));
+    thread::sleep(Duration::from_millis(50));
+    store.shutdown();
+    handle.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_shutdown_unblocks_async_insert_and_insert_batch() {
+    let store = Arc::new(make_store(2, 2)); // capacity=4
+    for _ in 0..4 {
+        store.insert_sync(&[&[1, 2]]);
+    }
+
+    let s1 = store.clone();
+    let t1 = tokio::spawn(async move { s1.insert(&[&[3, 4]]).await });
+    let s2 = store.clone();
+    let t2 = tokio::spawn(async move {
+        let sample = [5u8, 6u8];
+        s2.insert_batch(&[sample.as_slice()], &[2], None).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    store.shutdown();
+
+    tokio::time::timeout(Duration::from_secs(2), t1)
+        .await
+        .expect("insert did not unblock on shutdown")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), t2)
+        .await
+        .expect("insert_batch did not unblock on shutdown")
+        .unwrap();
 }

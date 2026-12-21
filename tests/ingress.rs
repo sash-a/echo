@@ -16,18 +16,24 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{DrainerPool, TransportQueueItem};
 use echo::metrics::Metrics;
-use echo::selector::{FifoRemover, FifoSampler};
+use echo::rate_limiter::Unconstrained;
+use echo::sampler::Fifo;
 use echo::store::{ConsumerView, Store};
 
-fn make_store(batch_size: usize, num_batches: usize, elem_bytes: usize) -> Arc<Store> {
+fn make_store(
+    batch_size: usize,
+    num_batches: usize,
+    elem_bytes: usize,
+) -> Arc<Store<Fifo, Unconstrained>> {
     let specs = vec![ArraySpec::new(vec![elem_bytes], 1)];
     let capacity = batch_size * num_batches;
     Arc::new(Store::new(
         specs,
         batch_size,
-        num_batches,
-        Box::new(FifoSampler::new(batch_size, capacity)),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(batch_size),
+        Unconstrained,
+        None,
     ))
 }
 
@@ -36,7 +42,10 @@ fn read_view(view: &ConsumerView) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
 }
 
-async fn wait_for_batch(store: &Store, deadline: Duration) -> Option<ConsumerView> {
+async fn wait_for_batch(
+    store: &Store<Fifo, Unconstrained>,
+    deadline: Duration,
+) -> Option<ConsumerView> {
     let start = Instant::now();
     while start.elapsed() < deadline {
         if let Some(v) = store.try_sample() {

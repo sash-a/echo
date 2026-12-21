@@ -13,12 +13,16 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::PathBuf;
 
+use echo::array_spec::ArraySpec;
 use echo::host_pinning::register::CUDA_HOST_REGISTER_PORTABLE;
 use echo::host_pinning::resolve::{
     api, candidates, scan_mapped_runtimes, search_wheel_roots, Rung,
 };
 use echo::host_pinning::{pin_all, unpin_all, CudaApi, PinError, Region, RegisterFn, CUDA_SUCCESS};
-use echo::ring_buf::PytreeRingBuf;
+use echo::rate_limiter::Unconstrained;
+use echo::ring_buf::RingBuffer;
+use echo::sampler::Fifo;
+use echo::store::Store;
 
 // ===========================================================================
 // Resolution: the three-rung ladder
@@ -325,7 +329,7 @@ fn dropping_a_pinned_ring_buffer_unregisters_every_buffer() {
     // Teardown without a GPU: real ring buffer, stubbed CUDA. A leak here
     // would be invisible from Python, hence the injection point.
     let api = stub_api(stub_register_ok);
-    let mut ring = PytreeRingBuf::new(vec![64, 128], 8, 4);
+    let mut ring = RingBuffer::new(vec![64, 128], 8);
     ring.pin_with(api)
         .expect("stubbed registration should succeed");
 
@@ -344,7 +348,7 @@ fn dropping_a_pinned_ring_buffer_unregisters_every_buffer() {
 #[test]
 fn dropping_an_unpinned_ring_buffer_touches_no_cuda_entry_point() {
     let _api = stub_api(stub_register_ok);
-    drop(PytreeRingBuf::new(vec![64], 8, 4));
+    drop(RingBuffer::new(vec![64], 8));
     assert!(REGISTERED.with(|c| c.borrow().is_empty()));
     assert!(UNREGISTERED.with(|c| c.borrow().is_empty()));
 }
@@ -354,7 +358,7 @@ fn a_ring_buffer_whose_registration_fails_leaves_nothing_registered() {
     // The third array is rejected, so the two that took must be unregistered
     // and `Drop` must then do nothing more.
     let api = stub_api(stub_register);
-    let mut ring = PytreeRingBuf::new(vec![64, 64, 64, 64], 8, 4);
+    let mut ring = RingBuffer::new(vec![64, 64, 64, 64], 8);
     ring.pin_with(api).expect_err("the third array should fail");
 
     let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
@@ -365,6 +369,38 @@ fn a_ring_buffer_whose_registration_fails_leaves_nothing_registered() {
         after_rollback,
         "a failed pin must leave Drop with nothing to reverse"
     );
+}
+
+#[test]
+fn store_pin_with_registers_rolls_back_and_unregisters_on_drop() {
+    let api = stub_api(stub_register_ok);
+    let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![32], 4)];
+    let mut store = Store::new(specs, 2, 4, Fifo::new(2), Unconstrained, None);
+    store
+        .pin_with(api)
+        .expect("stubbed store registration should succeed");
+
+    let registered = REGISTERED.with(|c| c.borrow().clone());
+    assert_eq!(registered.len(), 2);
+    assert!(UNREGISTERED.with(|c| c.borrow().is_empty()));
+
+    drop(store);
+    assert_eq!(UNREGISTERED.with(|c| c.borrow().clone()), registered);
+
+    let api = stub_api(stub_register);
+    let specs = vec![
+        ArraySpec::new(vec![16], 4),
+        ArraySpec::new(vec![16], 4),
+        ArraySpec::new(vec![16], 4),
+        ArraySpec::new(vec![16], 4),
+    ];
+    let mut store = Store::new(specs, 2, 4, Fifo::new(2), Unconstrained, None);
+    store.pin_with(api).expect_err("the third array should fail");
+
+    let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
+    assert_eq!(after_rollback.len(), 2);
+    drop(store);
+    assert_eq!(UNREGISTERED.with(|c| c.borrow().clone()), after_rollback);
 }
 
 #[test]
@@ -464,7 +500,7 @@ fn a_real_ring_buffer_pins_and_unregisters_on_drop() {
         return;
     }
     let roots = dev_vendor_roots();
-    let mut ring = PytreeRingBuf::new(vec![1024, 2048], 64, 8);
+    let mut ring = RingBuffer::new(vec![1024, 2048], 64);
     ring.pin_host_memory(&roots)
         .expect("registration failed on a GPU host");
 
@@ -493,8 +529,8 @@ fn pinning_twice_in_one_process_reuses_the_resolved_runtime() {
         return;
     }
     let roots = dev_vendor_roots();
-    let mut first = PytreeRingBuf::new(vec![4096], 32, 4);
-    let mut second = PytreeRingBuf::new(vec![4096], 32, 4);
+    let mut first = RingBuffer::new(vec![4096], 32);
+    let mut second = RingBuffer::new(vec![4096], 32);
     first.pin_host_memory(&roots).expect("first ring failed");
     second.pin_host_memory(&roots).expect("second ring failed");
 }

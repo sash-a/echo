@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use echo::array_spec::ArraySpec;
 use echo::ingress::DrainerPool;
 use echo::metrics::Metrics;
-use echo::selector::{FifoRemover, FifoSampler};
+use echo::rate_limiter::Unconstrained;
+use echo::sampler::Fifo;
 use echo::store::{ConsumerView, Store};
 use echo::transport::tcp::{encode_handshake, TcpTransport};
 use echo::transport::Transport;
@@ -28,14 +29,15 @@ fn make_pool(
     specs: &[ArraySpec],
     batch_size: usize,
     num_batches: usize,
-) -> (Arc<Store>, Arc<DrainerPool>) {
+) -> (Arc<Store<Fifo, Unconstrained>>, Arc<DrainerPool>) {
     let capacity = batch_size * num_batches;
     let store = Arc::new(Store::new(
         specs.to_vec(),
         batch_size,
-        num_batches,
-        Box::new(FifoSampler::new(batch_size, capacity)),
-        Box::new(FifoRemover::new()),
+        capacity,
+        Fifo::new(batch_size),
+        Unconstrained,
+        None,
     ));
     let metrics = Metrics::new(1);
     let pool = Arc::new(DrainerPool::new(store.clone(), 1, 16, metrics));
@@ -61,7 +63,10 @@ async fn read_exact(stream: &mut TcpStream, n: usize) -> Vec<u8> {
     buf
 }
 
-async fn wait_for_batch(store: &Store, deadline: Duration) -> Option<ConsumerView> {
+async fn wait_for_batch(
+    store: &Store<Fifo, Unconstrained>,
+    deadline: Duration,
+) -> Option<ConsumerView> {
     let start = Instant::now();
     while start.elapsed() < deadline {
         if let Some(v) = store.try_sample() {

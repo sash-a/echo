@@ -23,6 +23,8 @@ use crossbeam::queue::ArrayQueue;
 use tokio::sync::{mpsc, Notify};
 
 use crate::metrics::Metrics;
+use crate::rate_limiter::RateLimiter;
+use crate::sampler::Sampler;
 use crate::store::Store;
 
 /// Raw sample bytes (concatenated arrays in pytree order).
@@ -115,7 +117,8 @@ pub struct TransportHandle {
 }
 
 /// Pool of drainer tasks that read from per-connection SPSC queues
-/// and insert into the Store.
+/// and insert into the Store. Non-generic so callers can hold it without type
+/// parameters; `new` monomorphises `drainer_task<S, L>`.
 pub struct DrainerPool {
     _runtime: tokio::runtime::Runtime,
     /// Per-drainer channel used to hand off newly-accepted transports to the
@@ -129,8 +132,8 @@ pub struct DrainerPool {
 }
 
 impl DrainerPool {
-    pub fn new(
-        store: Arc<Store>,
+    pub fn new<S: Sampler + 'static, L: RateLimiter + 'static>(
+        store: Arc<Store<S, L>>,
         num_drainers: usize,
         producer_queue_size: usize,
         metrics: Arc<Metrics>,
@@ -226,9 +229,9 @@ impl DrainerPool {
 
 /// Drain every transport queue once and hand the popped batch to the store.
 /// Returns whether any work was done. Public so tests can drive it directly.
-pub async fn drain_round(
+pub async fn drain_round<S: Sampler, L: RateLimiter>(
     transports: &[TransportHandle],
-    store: &Arc<Store>,
+    store: &Arc<Store<S, L>>,
     array_sizes: &[usize],
     metrics: &crate::metrics::DrainerMetrics,
     round_counter: usize,
@@ -297,8 +300,8 @@ pub async fn drain_round(
     true
 }
 
-async fn drainer_task(
-    store: Arc<Store>,
+async fn drainer_task<S: Sampler, L: RateLimiter>(
+    store: Arc<Store<S, L>>,
     mut transport_rx: mpsc::UnboundedReceiver<TransportHandle>,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,

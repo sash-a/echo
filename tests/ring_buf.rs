@@ -1,33 +1,35 @@
-use echo::ring_buf::PytreeRingBuf;
+use echo::ring_buf::RingBuffer;
 
 #[test]
 fn test_new_basic() {
-    let buf = PytreeRingBuf::new(vec![16, 32], 12, 4);
+    let buf = RingBuffer::new(vec![16, 32], 12);
     assert_eq!(buf.capacity(), 12);
     assert_eq!(buf.num_arrays(), 2);
+    assert_eq!(buf.slot_bytes(), &[16, 32]);
 }
 
 #[test]
-#[should_panic(expected = "capacity (5) must be a multiple of batch_size (3)")]
-fn test_capacity_not_multiple_of_batch_size() {
-    PytreeRingBuf::new(vec![8], 5, 3);
+fn test_capacity_need_not_divide_batch_size() {
+    let buf = RingBuffer::new(vec![8], 5);
+    assert_eq!(buf.capacity(), 5);
+    assert_eq!(buf.slot_bytes(), &[8]);
 }
 
 #[test]
 #[should_panic(expected = "capacity must be > 0")]
 fn test_capacity_zero() {
-    PytreeRingBuf::new(vec![8], 0, 1);
+    RingBuffer::new(vec![8], 0);
 }
 
 #[test]
 #[should_panic(expected = "slot_bytes must not be empty")]
 fn test_empty_slot_bytes() {
-    PytreeRingBuf::new(vec![], 4, 2);
+    RingBuffer::new(vec![], 4);
 }
 
 #[test]
 fn test_slot_mut_and_slot_ref() {
-    let buf = PytreeRingBuf::new(vec![4], 8, 4);
+    let buf = RingBuffer::new(vec![4], 8);
 
     // Write to slot 2, array 0
     let data: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD];
@@ -43,7 +45,7 @@ fn test_slot_mut_and_slot_ref() {
 
 #[test]
 fn test_slots_are_non_overlapping() {
-    let buf = PytreeRingBuf::new(vec![4], 8, 4);
+    let buf = RingBuffer::new(vec![4], 8);
 
     let data0: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
     let data1: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD];
@@ -62,8 +64,7 @@ fn test_slots_are_non_overlapping() {
 
 #[test]
 fn test_range_ptr_contiguous() {
-    // slot_bytes = 4, capacity = 4, batch_size = 2
-    let buf = PytreeRingBuf::new(vec![4], 4, 2);
+    let buf = RingBuffer::new(vec![4], 4);
 
     // Write to slot 0 and slot 1
     let data0: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
@@ -86,8 +87,7 @@ fn test_range_ptr_contiguous() {
 
 #[test]
 fn test_range_ptr_offset() {
-    // slot_bytes = 4, capacity = 6, batch_size = 3
-    let buf = PytreeRingBuf::new(vec![4], 6, 3);
+    let buf = RingBuffer::new(vec![4], 6);
 
     // Write distinct data to all 6 slots
     for slot in 0..6usize {
