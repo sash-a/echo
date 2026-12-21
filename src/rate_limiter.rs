@@ -1,5 +1,9 @@
 //! Flow-control policies that regulate producer claims and consumer sampling.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crossbeam_utils::CachePadded;
+
 /// Policy governing how far inserts and samples may run relative to each other.
 pub trait RateLimiter: Send + Sync {
     /// True when `can_sample` is always true, letting `Store` skip `live_size`
@@ -36,5 +40,96 @@ impl RateLimiter for Unconstrained {
     #[inline(always)]
     fn on_sample(&self, _count: usize) -> bool {
         false
+    }
+}
+
+/// Atomic rate limiter backing both `MinSize` and `SampleToInsertRatio`.
+pub struct RatioLimiter {
+    samples_per_insert: f64,
+    min_size_to_sample: usize,
+    min_diff: f64,
+    max_diff: f64,
+    samples: CachePadded<AtomicUsize>,
+}
+
+impl RatioLimiter {
+    /// Gate sampling until at least `min_size_to_sample` live slots exist.
+    pub fn min_size(min_size_to_sample: usize) -> Self {
+        Self {
+            samples_per_insert: 1.0,
+            min_size_to_sample,
+            min_diff: f64::NEG_INFINITY,
+            max_diff: f64::INFINITY,
+            samples: CachePadded::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Enforce `min_diff <= inserts * samples_per_insert - samples <= max_diff`
+    /// centered on `min_size_to_sample * samples_per_insert`.
+    pub fn sample_to_insert_ratio(
+        samples_per_insert: f64,
+        min_size_to_sample: usize,
+        error_buffer: f64,
+    ) -> Self {
+        assert!(
+            samples_per_insert.is_finite() && samples_per_insert > 0.0,
+            "samples_per_insert must be finite and > 0"
+        );
+        assert!(
+            error_buffer.is_finite() && error_buffer >= 0.0,
+            "error_buffer must be finite and >= 0"
+        );
+        let center = (min_size_to_sample as f64) * samples_per_insert;
+        Self {
+            samples_per_insert,
+            min_size_to_sample,
+            min_diff: center - error_buffer,
+            max_diff: center + error_buffer,
+            samples: CachePadded::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl RateLimiter for RatioLimiter {
+    #[inline]
+    fn insert_allowance(&self, claimed: usize) -> usize {
+        if self.max_diff.is_infinite() {
+            return usize::MAX;
+        }
+        // SeqCst pairs with `on_sample` and `producer_waiters` in `wait_for_space`.
+        let samples = self.samples.load(Ordering::SeqCst);
+        let raw = ((samples as f64) + self.max_diff) / self.samples_per_insert;
+        let mut max_inserts = if raw.is_nan() || raw <= 0.0 {
+            0
+        } else if raw >= usize::MAX as f64 {
+            return usize::MAX;
+        } else {
+            raw.floor() as usize
+        };
+        // Step back if floating-point rounding pushes `max_inserts` past `max_diff`.
+        while max_inserts > 0
+            && (max_inserts as f64) * self.samples_per_insert - (samples as f64) > self.max_diff
+        {
+            max_inserts -= 1;
+        }
+        max_inserts.saturating_sub(claimed)
+    }
+
+    #[inline]
+    fn can_sample(&self, live_size: usize, committed_head: usize) -> bool {
+        if live_size < self.min_size_to_sample {
+            return false;
+        }
+        if self.min_diff.is_infinite() {
+            return true;
+        }
+        let samples = self.samples.load(Ordering::Acquire);
+        (committed_head as f64) * self.samples_per_insert - (samples as f64) >= self.min_diff
+    }
+
+    #[inline]
+    fn on_sample(&self, count: usize) -> bool {
+        self.samples.fetch_add(count, Ordering::SeqCst);
+        !self.max_diff.is_infinite()
     }
 }

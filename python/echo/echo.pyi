@@ -5,7 +5,6 @@ from typing import Any
 
 import numpy as np
 
-
 class TcpTransport:
     def __init__(self, port: int, num_threads: int = 8) -> None: ...
 
@@ -18,6 +17,23 @@ class Uniform:
     sort_indices: bool
     seed: int | None
     def __init__(self, sort_indices: bool = False, seed: int | None = None) -> None: ...
+
+
+class MinSize:
+    min_size_to_sample: int
+    def __init__(self, min_size_to_sample: int) -> None: ...
+
+
+class SampleToInsertRatio:
+    samples_per_insert: float
+    min_size_to_sample: int
+    error_buffer: float
+    def __init__(
+        self,
+        samples_per_insert: float,
+        min_size_to_sample: int,
+        error_buffer: float,
+    ) -> None: ...
 
 
 class HistSnapshot:
@@ -64,6 +80,7 @@ class _Server:
         chunk_size: int | None = None,
         write_headroom: int | None = None,
         sampler: Fifo | Uniform | None = None,
+        rate_limiter: MinSize | SampleToInsertRatio | None = None,
     ) -> None: ...
     @property
     def port(self) -> int: ...
