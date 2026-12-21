@@ -4,7 +4,15 @@ from typing import Any, NamedTuple
 import numpy as np
 import optree
 
-from echo.echo import Fifo, SampleInfo, TcpTransport, Uniform, _Server
+from echo.echo import (
+    Fifo,
+    MinSize,
+    SampleInfo,
+    SampleToInsertRatio,
+    TcpTransport,
+    Uniform,
+    _Server,
+)
 
 
 class Sample(NamedTuple):
@@ -40,9 +48,12 @@ class Server:
             writes (``Uniform`` only; must be a positive multiple of ``chunk_size``)
         sampler: Sampling strategy (``Fifo()`` or ``Uniform(...)``; defaults to
             ``Fifo()``)
+        rate_limiter: Optional flow-control policy (``MinSize(...)`` or
+            ``SampleToInsertRatio(...)``; defaults to unconstrained)
 
     Raises:
-        ValueError: If any buffer, chunk, headroom, or sampler setting is invalid.
+        ValueError: If any buffer, chunk, headroom, sampler, or rate limiter
+            setting is invalid.
         RuntimeError: If ``pin_host_memory`` is set and the buffers could not
             be page-locked.
 
@@ -67,6 +78,7 @@ class Server:
         chunk_size: int | None = None,
         write_headroom: int | None = None,
         sampler: Fifo | Uniform | None = None,
+        rate_limiter: MinSize | SampleToInsertRatio | None = None,
     ):
         leaves, self._treedef = optree.tree_flatten(example)
 
@@ -91,6 +103,7 @@ class Server:
             chunk_size=chunk_size,
             write_headroom=write_headroom,
             sampler=sampler,
+            rate_limiter=rate_limiter,
         )
 
     def start(self) -> None:

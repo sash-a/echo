@@ -3,7 +3,9 @@ from importlib.metadata import version
 from echo.echo import (
     Fifo,
     HistSnapshot,
+    MinSize,
     SampleInfo,
+    SampleToInsertRatio,
     TcpTransport,
     Uniform,
 )
@@ -14,15 +16,17 @@ from echo.trajectory_accumulator import TrajectoryAccumulator
 __version__ = version("id-echo")
 
 __all__ = [
-    "Server",
+    "ConnectionClosedError",
+    "Fifo",
+    "HistSnapshot",
+    "MinSize",
     "Sample",
     "SampleInfo",
-    "HistSnapshot",
-    "Fifo",
-    "Uniform",
-    "TcpTransport",
+    "SampleToInsertRatio",
+    "Server",
     "TcpClient",
-    "ConnectionClosedError",
+    "TcpTransport",
     "TrajectoryAccumulator",
+    "Uniform",
     "__version__",
 ]

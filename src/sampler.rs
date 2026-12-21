@@ -141,6 +141,27 @@ pub fn default_uniform_headroom(chunk_size: usize, batch_size: usize) -> usize {
     min_headroom.div_ceil(chunk_size) * chunk_size
 }
 
+/// Like [`default_uniform_headroom`], also covering `ceil(batch_size / spi)`.
+/// Returns `None` if `spi` is invalid or the result overflows `usize`.
+pub fn default_headroom_for_ratio(
+    chunk_size: usize,
+    batch_size: usize,
+    samples_per_insert: f64,
+) -> Option<usize> {
+    assert!(chunk_size > 0, "chunk_size must be > 0");
+    if !samples_per_insert.is_finite() || samples_per_insert <= 0.0 {
+        return None;
+    }
+    let needed = (batch_size as f64 / samples_per_insert).ceil();
+    if !needed.is_finite() || needed >= usize::MAX as f64 {
+        return None;
+    }
+    let min_headroom = chunk_size.max(batch_size).max(needed as usize);
+    min_headroom
+        .checked_add(chunk_size - 1)
+        .map(|v| (v / chunk_size) * chunk_size)
+}
+
 /// Without-replacement uniform replay sampler backed by ping-pong staging buffers.
 pub struct Uniform {
     batch_size: usize,

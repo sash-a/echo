@@ -12,7 +12,10 @@ pub mod staging;
 pub mod store;
 pub mod transport;
 
-use py_bindings::{PyFifo, PyHistSnapshot, PySampleInfo, PyServer, PyTcpTransport, PyUniform};
+use py_bindings::{
+    PyFifo, PyHistSnapshot, PyMinSize, PySampleInfo, PySampleToInsertRatio, PyServer,
+    PyTcpTransport, PyUniform,
+};
 
 #[pymodule]
 fn echo(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -20,6 +23,8 @@ fn echo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTcpTransport>()?;
     m.add_class::<PyFifo>()?;
     m.add_class::<PyUniform>()?;
+    m.add_class::<PyMinSize>()?;
+    m.add_class::<PySampleToInsertRatio>()?;
     m.add_class::<PySampleInfo>()?;
     m.add_class::<PyHistSnapshot>()?;
     Ok(())

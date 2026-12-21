@@ -13,8 +13,10 @@ use pyo3::prelude::*;
 use crate::array_spec::ArraySpec;
 use crate::ingress::DrainerPool;
 use crate::metrics::Metrics;
-use crate::rate_limiter::Unconstrained;
-use crate::sampler::{default_uniform_headroom, Fifo, Sampler, Uniform};
+use crate::rate_limiter::{RateLimiter, RatioLimiter, Unconstrained};
+use crate::sampler::{
+    default_headroom_for_ratio, default_uniform_headroom, Fifo, Sampler, Uniform,
+};
 use crate::store::{Store, StoreOps};
 use crate::transport::{self, TcpTransport};
 
@@ -66,6 +68,53 @@ enum SamplerConfig {
     Uniform {
         sort_indices: bool,
         seed: Option<u64>,
+    },
+}
+
+/// Configuration for a warm-up gate blocking sampling until `min_size_to_sample`
+/// live committed transitions exist.
+#[pyclass(name = "MinSize", frozen, get_all)]
+pub struct PyMinSize {
+    pub min_size_to_sample: i64,
+}
+
+#[pymethods]
+impl PyMinSize {
+    #[new]
+    fn new(min_size_to_sample: i64) -> Self {
+        Self { min_size_to_sample }
+    }
+}
+
+/// Configuration for item-level sample-to-insert ratio pacing.
+#[pyclass(name = "SampleToInsertRatio", frozen, get_all)]
+pub struct PySampleToInsertRatio {
+    pub samples_per_insert: f64,
+    pub min_size_to_sample: i64,
+    pub error_buffer: f64,
+}
+
+#[pymethods]
+impl PySampleToInsertRatio {
+    #[new]
+    fn new(samples_per_insert: f64, min_size_to_sample: i64, error_buffer: f64) -> Self {
+        Self {
+            samples_per_insert,
+            min_size_to_sample,
+            error_buffer,
+        }
+    }
+}
+
+enum RateLimiterConfig {
+    Unconstrained,
+    MinSize {
+        min_size_to_sample: i64,
+    },
+    SampleToInsertRatio {
+        samples_per_insert: f64,
+        min_size_to_sample: i64,
+        error_buffer: f64,
     },
 }
 
@@ -185,6 +234,7 @@ impl PyServer {
         chunk_size = None,
         write_headroom = None,
         sampler = None,
+        rate_limiter = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -201,6 +251,7 @@ impl PyServer {
         chunk_size: Option<i64>,
         write_headroom: Option<i64>,
         sampler: Option<&Bound<'_, PyAny>>,
+        rate_limiter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if shapes.len() != dtype_sizes.len() {
             return Err(PyValueError::new_err(
@@ -223,6 +274,29 @@ impl PyServer {
                 SamplerConfig::Uniform {
                     sort_indices: u.sort_indices,
                     seed: u.seed,
+                }
+            }
+        };
+
+        let limiter_cfg = match rate_limiter {
+            None => RateLimiterConfig::Unconstrained,
+            Some(rl) if rl.cast::<PyMinSize>().is_ok() => {
+                let m = rl.cast::<PyMinSize>()?.borrow();
+                RateLimiterConfig::MinSize {
+                    min_size_to_sample: m.min_size_to_sample,
+                }
+            }
+            Some(rl) => {
+                let r = rl.cast::<PySampleToInsertRatio>().map_err(|_| {
+                    PyValueError::new_err(
+                        "rate_limiter must be MinSize or SampleToInsertRatio",
+                    )
+                })?;
+                let r = r.borrow();
+                RateLimiterConfig::SampleToInsertRatio {
+                    samples_per_insert: r.samples_per_insert,
+                    min_size_to_sample: r.min_size_to_sample,
+                    error_buffer: r.error_buffer,
                 }
             }
         };
@@ -277,6 +351,14 @@ impl PyServer {
             )));
         }
 
+        let (limiter, ratio_spi) = validate_rate_limiter(
+            &limiter_cfg,
+            &sampler_cfg,
+            batch_size,
+            chunk_size,
+            capacity,
+        )?;
+
         let specs: Vec<ArraySpec> = shapes
             .into_iter()
             .zip(dtype_sizes)
@@ -298,17 +380,13 @@ impl PyServer {
                         "write_headroom is not supported for Fifo",
                     ));
                 }
-                let store = Store::new(
+                build_for_limiter(
+                    py,
                     specs,
                     batch_size,
                     capacity,
                     Fifo::new(batch_size),
-                    Unconstrained,
-                    Some(metrics.clone()),
-                );
-                build_py_server(
-                    py,
-                    store,
+                    limiter,
                     transport,
                     transport_specs,
                     num_drainers,
@@ -331,7 +409,13 @@ impl PyServer {
                         }
                         wh
                     }
-                    None => default_uniform_headroom(chunk_size, batch_size),
+                    None => match ratio_spi {
+                        Some(spi) => default_headroom_for_ratio(chunk_size, batch_size, spi)
+                            .ok_or_else(|| {
+                                PyValueError::new_err("computed write_headroom overflow")
+                            })?,
+                        None => default_uniform_headroom(chunk_size, batch_size),
+                    },
                 };
                 let sampler = Uniform::new(
                     slot_bytes,
@@ -342,17 +426,13 @@ impl PyServer {
                     sort_indices,
                     seed,
                 );
-                let store = Store::new(
+                build_for_limiter(
+                    py,
                     specs,
                     batch_size,
                     capacity,
                     sampler,
-                    Unconstrained,
-                    Some(metrics.clone()),
-                );
-                build_py_server(
-                    py,
-                    store,
+                    limiter,
                     transport,
                     transport_specs,
                     num_drainers,
@@ -459,10 +539,142 @@ impl PyServer {
     }
 }
 
+fn validate_min_size(
+    min_size: i64,
+    sampler_cfg: &SamplerConfig,
+    batch_size: usize,
+    chunk_size: usize,
+    capacity: usize,
+) -> PyResult<usize> {
+    if min_size < 0 || (min_size as usize) < chunk_size {
+        return Err(PyValueError::new_err(format!(
+            "min_size_to_sample ({min_size}) must be >= chunk_size ({chunk_size})"
+        )));
+    }
+    let min_size = min_size as usize;
+    if matches!(sampler_cfg, SamplerConfig::Uniform { .. }) && min_size < batch_size {
+        return Err(PyValueError::new_err(format!(
+            "min_size_to_sample ({min_size}) must be >= batch_size ({batch_size})"
+        )));
+    }
+    if min_size > capacity {
+        return Err(PyValueError::new_err(format!(
+            "min_size_to_sample ({min_size}) must be <= capacity ({capacity})"
+        )));
+    }
+    Ok(min_size)
+}
+
+fn validate_rate_limiter(
+    limiter_cfg: &RateLimiterConfig,
+    sampler_cfg: &SamplerConfig,
+    batch_size: usize,
+    chunk_size: usize,
+    capacity: usize,
+) -> PyResult<(Option<RatioLimiter>, Option<f64>)> {
+    match *limiter_cfg {
+        RateLimiterConfig::Unconstrained => Ok((None, None)),
+        RateLimiterConfig::MinSize { min_size_to_sample } => {
+            let min_size =
+                validate_min_size(min_size_to_sample, sampler_cfg, batch_size, chunk_size, capacity)?;
+            Ok((Some(RatioLimiter::min_size(min_size)), None))
+        }
+        RateLimiterConfig::SampleToInsertRatio {
+            samples_per_insert,
+            min_size_to_sample,
+            error_buffer,
+        } => {
+            let min_size =
+                validate_min_size(min_size_to_sample, sampler_cfg, batch_size, chunk_size, capacity)?;
+            if !samples_per_insert.is_finite() || samples_per_insert <= 0.0 {
+                return Err(PyValueError::new_err(
+                    "samples_per_insert must be finite and > 0",
+                ));
+            }
+            let min_error_buffer =
+                (batch_size as f64).max((chunk_size as f64) * samples_per_insert);
+            if !error_buffer.is_finite() || error_buffer < min_error_buffer {
+                return Err(PyValueError::new_err(format!(
+                    "error_buffer ({error_buffer}) must be finite and >= max(batch_size, chunk_size * samples_per_insert) ({min_error_buffer})"
+                )));
+            }
+            let center = (min_size as f64) * samples_per_insert;
+            let min_diff = center - error_buffer;
+            let max_diff = center + error_buffer;
+            if !center.is_finite() || !min_diff.is_finite() || !max_diff.is_finite() {
+                return Err(PyValueError::new_err(
+                    "samples_per_insert and error_buffer overflow rate limiter bounds",
+                ));
+            }
+            Ok((
+                Some(RatioLimiter::sample_to_insert_ratio(
+                    samples_per_insert,
+                    min_size,
+                    error_buffer,
+                )),
+                Some(samples_per_insert),
+            ))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_py_server<S: Sampler + 'static>(
+fn build_for_limiter<S: Sampler + 'static>(
     py: Python<'_>,
-    mut store: Store<S, Unconstrained>,
+    specs: Vec<ArraySpec>,
+    batch_size: usize,
+    capacity: usize,
+    sampler: S,
+    rate_limiter: Option<RatioLimiter>,
+    transport: Option<&Bound<'_, PyAny>>,
+    transport_specs: Vec<ArraySpec>,
+    num_drainers: usize,
+    producer_queue_size: usize,
+    pin_host_memory: bool,
+    metrics: Arc<Metrics>,
+) -> PyResult<PyServer> {
+    match rate_limiter {
+        None => build_py_server(
+            py,
+            Store::new(
+                specs,
+                batch_size,
+                capacity,
+                sampler,
+                Unconstrained,
+                Some(metrics.clone()),
+            ),
+            transport,
+            transport_specs,
+            num_drainers,
+            producer_queue_size,
+            pin_host_memory,
+            metrics,
+        ),
+        Some(rl) => build_py_server(
+            py,
+            Store::new(
+                specs,
+                batch_size,
+                capacity,
+                sampler,
+                rl,
+                Some(metrics.clone()),
+            ),
+            transport,
+            transport_specs,
+            num_drainers,
+            producer_queue_size,
+            pin_host_memory,
+            metrics,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_py_server<S: Sampler + 'static, L: RateLimiter + 'static>(
+    py: Python<'_>,
+    mut store: Store<S, L>,
     transport: Option<&Bound<'_, PyAny>>,
     transport_specs: Vec<ArraySpec>,
     num_drainers: usize,

@@ -79,11 +79,27 @@ impl Claimed {
         max_allowance: usize,
         metrics: Option<&DrainerMetrics>,
     ) -> Option<(usize, usize)> {
+        self.try_claim_with(want, |_| max_allowance, metrics)
+    }
+
+    /// Like [`Self::try_claim`], recomputing the allowance on every CAS attempt
+    /// so concurrent callers never overshoot a shared rate limit.
+    pub fn try_claim_with(
+        &self,
+        want: usize,
+        allowance_for: impl Fn(usize) -> usize,
+        metrics: Option<&DrainerMetrics>,
+    ) -> Option<(usize, usize)> {
         let mut retries = 0u64;
         loop {
             let claimed = self.claimed.load(Ordering::Relaxed);
             let write_limit = self.write_limit.load(Ordering::Acquire);
-            if claimed >= write_limit || max_allowance == 0 {
+            let max_allowance = if claimed >= write_limit {
+                0
+            } else {
+                allowance_for(claimed)
+            };
+            if max_allowance == 0 {
                 if let Some(m) = metrics {
                     m.record_reservation_retries(retries);
                 }
@@ -463,11 +479,11 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     }
 
     #[inline]
-    fn insert_allowance(&self) -> usize {
+    fn allowance_for(&self, claimed: usize) -> usize {
         if L::IS_UNCONSTRAINED {
             usize::MAX
         } else {
-            self.rate_limiter.insert_allowance(self.claimed.claimed())
+            self.rate_limiter.insert_allowance(claimed)
         }
     }
 
@@ -477,8 +493,10 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.insert_allowance();
-            let Some((pos, _n)) = self.claimed.try_claim(1, allowance, None) else {
+            let Some((pos, _n)) = self
+                .claimed
+                .try_claim_with(1, |c| self.allowance_for(c), None)
+            else {
                 if !self.wait_for_space().await {
                     return;
                 }
@@ -495,8 +513,10 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.insert_allowance();
-            let Some((pos, _n)) = self.claimed.try_claim(1, allowance, None) else {
+            let Some((pos, _n)) = self
+                .claimed
+                .try_claim_with(1, |c| self.allowance_for(c), None)
+            else {
                 std::hint::spin_loop();
                 continue;
             };
@@ -520,10 +540,9 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             if self.is_shutdown() {
                 return;
             }
-            let allowance = self.insert_allowance();
             let Some((start, n)) =
                 self.claimed
-                    .try_claim(samples.len() - done, allowance, metrics)
+                    .try_claim_with(samples.len() - done, |c| self.allowance_for(c), metrics)
             else {
                 if !self.wait_for_space().await {
                     return;
