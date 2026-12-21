@@ -1,9 +1,11 @@
 from importlib.metadata import version
 
 from echo.echo import (
+    Fifo,
     HistSnapshot,
     SampleInfo,
     TcpTransport,
+    Uniform,
 )
 from echo.server import Sample, Server
 from echo.tcp_client import ConnectionClosedError, TcpClient
@@ -16,6 +18,8 @@ __all__ = [
     "Sample",
     "SampleInfo",
     "HistSnapshot",
+    "Fifo",
+    "Uniform",
     "TcpTransport",
     "TcpClient",
     "ConnectionClosedError",

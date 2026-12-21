@@ -5,7 +5,7 @@ use std::time::Duration;
 use echo::array_spec::ArraySpec;
 use echo::metrics::Metrics;
 use echo::rate_limiter::Unconstrained;
-use echo::sampler::Fifo;
+use echo::sampler::{default_uniform_headroom, Fifo, Uniform};
 use echo::store::Store;
 
 fn make_store(batch_size: usize, num_batches: usize) -> Store<Fifo, Unconstrained> {
@@ -355,4 +355,185 @@ async fn test_shutdown_unblocks_async_insert_and_insert_batch() {
         .await
         .expect("insert_batch did not unblock on shutdown")
         .unwrap();
+}
+
+// === Uniform Store & Stress Tests ===
+
+fn make_uniform_store(
+    capacity: usize,
+    batch_size: usize,
+    chunk_size: usize,
+    seed: Option<u64>,
+) -> Store<Uniform, Unconstrained> {
+    let specs = vec![ArraySpec::new(vec![16], 1), ArraySpec::new(vec![8], 1)];
+    let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let sampler = Uniform::new(
+        slot_bytes,
+        batch_size,
+        capacity,
+        chunk_size,
+        headroom,
+        false,
+        seed,
+    );
+    Store::new(specs, batch_size, capacity, sampler, Unconstrained, None)
+}
+
+fn encode_tagged(seq: u64) -> ([u8; 16], [u8; 8]) {
+    let mut a = [0u8; 16];
+    a[..8].copy_from_slice(&seq.to_le_bytes());
+    a[8..].copy_from_slice(&(!seq).to_le_bytes());
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+    (a, b)
+}
+
+fn verify_tagged_view(view: &echo::store::ConsumerView, expected_batch_size: usize) {
+    assert_eq!(view.count, expected_batch_size);
+    let a = unsafe { std::slice::from_raw_parts(view.arrays[0].0 as *const u8, view.arrays[0].1) };
+    let b = unsafe { std::slice::from_raw_parts(view.arrays[1].0 as *const u8, view.arrays[1].1) };
+    let keys = view.keys.as_ref().expect("uniform view must have keys");
+    let probs = view
+        .probabilities
+        .as_ref()
+        .expect("uniform view must have probabilities");
+    assert!(view.priorities.is_none());
+    assert_eq!(keys.len(), expected_batch_size);
+    assert_eq!(probs.len(), expected_batch_size);
+
+    let mut unique = keys.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), expected_batch_size, "batch keys must be distinct");
+
+    for i in 0..expected_batch_size {
+        let a_slice = &a[i * 16..(i + 1) * 16];
+        let b_slice = &b[i * 8..(i + 1) * 8];
+        let seq = u64::from_le_bytes(a_slice[..8].try_into().unwrap());
+        let inv = u64::from_le_bytes(a_slice[8..].try_into().unwrap());
+        let chk = u64::from_le_bytes(b_slice.try_into().unwrap());
+        assert_eq!(inv, !seq, "torn read detected in array 0");
+        assert_eq!(
+            chk,
+            seq.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            "torn read detected across arrays"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_uniform_blocks_at_capacity_then_advances_across_headroom() {
+    let store = Arc::new(make_uniform_store(8, 2, 2, Some(1))); // headroom=2, R=10
+
+    for i in 0u64..8 {
+        let (a, b) = encode_tagged(i);
+        store.insert(&[&a[..], &b[..]]).await;
+    }
+    assert_eq!(store.size(), 8);
+
+    // 9th insert must block until sample() advances write_limit.
+    let s = store.clone();
+    let blocked = tokio::spawn(async move {
+        let (a, b) = encode_tagged(8);
+        s.insert(&[&a[..], &b[..]]).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!blocked.is_finished(), "producer should block at capacity");
+
+    let v0 = store.try_sample().expect("batch ready");
+    verify_tagged_view(&v0, 2);
+    assert_eq!(store.size(), 8);
+
+    tokio::time::timeout(Duration::from_secs(2), blocked)
+        .await
+        .expect("producer should wake after sample() advances write_limit")
+        .unwrap();
+
+    // Inserting 10th fills the headroom chunk [8..10).
+    let (a9, b9) = encode_tagged(9);
+    store.insert(&[&a9[..], &b9[..]]).await;
+    assert_eq!(store.size(), 8);
+
+    // 11th insert must block at headroom limit until the next sample() advances write_limit.
+    let s2 = store.clone();
+    let blocked_headroom = tokio::spawn(async move {
+        let (a, b) = encode_tagged(10);
+        s2.insert(&[&a[..], &b[..]]).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !blocked_headroom.is_finished(),
+        "producer should block when headroom is full"
+    );
+
+    let v1 = store.try_sample().expect("second batch ready");
+    verify_tagged_view(&v1, 2);
+    assert!(v1.keys.unwrap().iter().all(|&k| (2..10).contains(&k)));
+
+    tokio::time::timeout(Duration::from_secs(2), blocked_headroom)
+        .await
+        .expect("producer should wake after second sample() advances write_limit")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_uniform_multithreaded_stress_wrap_and_shutdown() {
+    let capacity = 32;
+    let batch_size = 8;
+    let chunk_size = 4; // headroom=8, R=40
+    let store = Arc::new(make_uniform_store(capacity, batch_size, chunk_size, Some(99)));
+    let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let mut producers = Vec::new();
+    for _ in 0..6 {
+        let s = store.clone();
+        let seq = next_seq.clone();
+        producers.push(tokio::spawn(async move {
+            loop {
+                if s.is_shutdown() {
+                    break;
+                }
+                let id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (a, b) = encode_tagged(id);
+                let mut combined = [0u8; 24];
+                combined[..16].copy_from_slice(&a);
+                combined[16..].copy_from_slice(&b);
+                s.insert_batch(&[&combined[..]], &[16, 8], None).await;
+            }
+        }));
+    }
+
+    // Consume many batches across multiple wraps of R = 40.
+    let consumer_store = store.clone();
+    let consumer = thread::spawn(move || {
+        let mut max_key_seen = 0u64;
+        for _ in 0..200 {
+            let view = consumer_store.sample().expect("sample before shutdown");
+            verify_tagged_view(&view, batch_size);
+            let keys = view.keys.unwrap();
+            let min_key = *keys.iter().min().unwrap();
+            let max_key = *keys.iter().max().unwrap();
+            let safe_start_lb = max_key_seen.saturating_add(1).saturating_sub(capacity as u64);
+            assert!(
+                min_key >= safe_start_lb,
+                "key {min_key} fell below lower bound {safe_start_lb} (max_seen={max_key_seen})"
+            );
+            max_key_seen = max_key_seen.max(max_key);
+            assert!(consumer_store.size() <= capacity);
+        }
+    });
+
+    tokio::task::spawn_blocking(move || consumer.join().unwrap())
+        .await
+        .unwrap();
+
+    store.shutdown();
+    for p in producers {
+        tokio::time::timeout(Duration::from_secs(2), p)
+            .await
+            .expect("producer did not shut down cleanly")
+            .unwrap();
+    }
+    assert!(store.sample().is_none());
 }

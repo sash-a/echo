@@ -23,6 +23,9 @@ use crate::sampler::Sampler;
 pub struct ConsumerView {
     pub arrays: Vec<(usize, usize)>,
     pub count: usize,
+    pub keys: Option<Vec<u64>>,
+    pub probabilities: Option<Vec<f64>>,
+    pub priorities: Option<Vec<f64>>,
 }
 
 /// Decrements `producer_waiters` even if the awaiting task is cancelled.
@@ -561,15 +564,18 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     /// Block until a batch is ready. Returns `None` on shutdown.
     /// Releases the previous batch's slots on entry.
     pub fn sample(&self) -> Option<ConsumerView> {
+        if self.is_shutdown() {
+            return None;
+        }
         self.release_and_maybe_wake();
         if !self.is_sample_ready() {
             let mut guard = self.consumer_mu.lock();
             loop {
+                if self.is_shutdown() {
+                    return None;
+                }
                 if self.is_sample_ready() {
                     break;
-                }
-                if self.shutdown.load(Ordering::Acquire) {
-                    return None;
                 }
                 self.consumer_cv.wait(&mut guard);
             }

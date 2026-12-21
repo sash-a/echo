@@ -4,7 +4,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import optree
 
-from echo.echo import SampleInfo, TcpTransport, _Server
+from echo.echo import Fifo, SampleInfo, TcpTransport, Uniform, _Server
 
 
 class Sample(NamedTuple):
@@ -25,22 +25,33 @@ class Server:
             ``submit()`` to feed samples directly. Custom transports
             (gRPC, RDMA, …) can be wired by implementing the Rust
             ``Transport`` trait.
-        num_buffers: Number of ring buffer batches (min 2, default 3)
+        num_buffers: Number of ring buffer batches (min 2, default 3 when
+            ``capacity`` is omitted; mutually exclusive with ``capacity``)
         num_drainers: Number of threads draining from producer queues
         producer_queue_size: Per-connection queue size
-        pin_host_memory: CUDA-page-lock the ring buffers, so a downstream H2D
-            copy is a real DMA transfer instead of a staging copy.
+        pin_host_memory: CUDA-page-lock the sampler's DMA source buffers so a
+            downstream H2D copy is a real DMA transfer instead of a staging
+            copy (ring buffers for ``Fifo``; the two ping-pong staging buffers,
+            ``2 * batch_size * bytes_per_sample``, for ``Uniform``).
+        capacity: Logical item capacity (mutually exclusive with ``num_buffers``)
+        chunk_size: Claim/commit chunk size (defaults to ``batch_size`` for
+            ``Fifo``, ``min(64, batch_size)`` for ``Uniform``)
+        write_headroom: Extra ring slots beyond ``capacity`` for concurrent
+            writes (``Uniform`` only; must be a positive multiple of ``chunk_size``)
+        sampler: Sampling strategy (``Fifo()`` or ``Uniform(...)``; defaults to
+            ``Fifo()``)
 
     Raises:
+        ValueError: If any buffer, chunk, headroom, or sampler setting is invalid.
         RuntimeError: If ``pin_host_memory`` is set and the buffers could not
             be page-locked.
 
     Lifetime: the numpy arrays returned by ``sample()`` are views into
-    Rust-owned ring-buffer memory. They are invalidated as soon as the next
-    batch reuses those slots, and the memory is freed when this Server is
-    garbage-collected. Don't keep references to a batch beyond the next
-    sample() call without ``np.copy``, and don't drop the Server while you
-    still hold sample arrays.
+    Rust-owned memory (ring buffers for ``Fifo``, ping-pong staging buffers for
+    ``Uniform``). They are invalidated as soon as the next batch reuses those
+    buffers, and the memory is freed when this Server is garbage-collected.
+    Don't keep references to a batch beyond the next sample() call without
+    ``np.copy``, and don't drop the Server while you still hold sample arrays.
     """
 
     def __init__(
@@ -48,10 +59,14 @@ class Server:
         example: Any,
         batch_size: int,
         transport: TcpTransport | None = None,
-        num_buffers: int = 3,
+        num_buffers: int | None = None,
         num_drainers: int = 8,
         producer_queue_size: int = 8,
         pin_host_memory: bool = False,
+        capacity: int | None = None,
+        chunk_size: int | None = None,
+        write_headroom: int | None = None,
+        sampler: Fifo | Uniform | None = None,
     ):
         leaves, self._treedef = optree.tree_flatten(example)
 
@@ -72,6 +87,10 @@ class Server:
             num_drainers=num_drainers,
             producer_queue_size=producer_queue_size,
             pin_host_memory=pin_host_memory,
+            capacity=capacity,
+            chunk_size=chunk_size,
+            write_headroom=write_headroom,
+            sampler=sampler,
         )
 
     def start(self) -> None:

@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use echo::rate_limiter::{RateLimiter, Unconstrained};
 use echo::ring_buf::RingBuffer;
-use echo::sampler::{Fifo, Sampler};
+use echo::sampler::{default_uniform_headroom, Fifo, Sampler, Uniform};
+use echo::staging::PingPongStaging;
 use echo::store::{Claimed, Committed};
 
 // === Claimed ===
@@ -116,6 +117,9 @@ fn test_fifo_ready_sample_release_and_wrap() {
     assert!(!wake0);
     assert_eq!(v0.count, 3);
     assert_eq!(v0.arrays[0], ring.range_ptr(0, 0, 3));
+    assert!(v0.keys.is_none());
+    assert!(v0.probabilities.is_none());
+    assert!(v0.priorities.is_none());
     assert_eq!(fifo.live_size(&claimed, &committed), 0);
 
     // Releasing batch 0 raises write_limit by batch_size.
@@ -140,4 +144,164 @@ fn test_unconstrained_is_zst_and_permissive() {
     assert_eq!(rl.insert_allowance(0), usize::MAX);
     assert!(rl.can_sample(0, 0));
     assert!(!rl.on_sample(4));
+}
+
+// === PingPongStaging ===
+
+#[test]
+fn test_ping_pong_staging_alternates_banks_and_gathers_array_major() {
+    let ring = RingBuffer::new(vec![2, 3], 4);
+    for slot in 0u8..4 {
+        unsafe {
+            std::ptr::copy_nonoverlapping([slot, slot + 10].as_ptr(), ring.slot_mut(slot as usize, 0), 2);
+            std::ptr::copy_nonoverlapping(
+                [slot + 100, slot + 110, slot + 120].as_ptr(),
+                ring.slot_mut(slot as usize, 1),
+                3,
+            );
+        }
+    }
+
+    let staging = PingPongStaging::new(vec![2, 3], 2);
+
+    let first = staging.gather(&ring, &[3, 1]);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].1, 4);
+    assert_eq!(first[1].1, 6);
+    let f0 = unsafe { std::slice::from_raw_parts(first[0].0 as *const u8, first[0].1) };
+    let f1 = unsafe { std::slice::from_raw_parts(first[1].0 as *const u8, first[1].1) };
+    assert_eq!(f0, &[3, 13, 1, 11]);
+    assert_eq!(f1, &[103, 113, 123, 101, 111, 121]);
+
+    // Second gather uses the other bank, leaving the first bank intact.
+    let second = staging.gather(&ring, &[0, 2]);
+    assert_ne!(second[0].0, first[0].0);
+    assert_ne!(second[1].0, first[1].0);
+    let s0 = unsafe { std::slice::from_raw_parts(second[0].0 as *const u8, second[0].1) };
+    let s1 = unsafe { std::slice::from_raw_parts(second[1].0 as *const u8, second[1].1) };
+    assert_eq!(s0, &[0, 10, 2, 12]);
+    assert_eq!(s1, &[100, 110, 120, 102, 112, 122]);
+    assert_eq!(f0, &[3, 13, 1, 11]);
+
+    // Third gather wraps back to the first bank.
+    let third = staging.gather(&ring, &[2, 0]);
+    assert_eq!(third[0].0, first[0].0);
+    assert_eq!(third[1].0, first[1].0);
+}
+
+// === Uniform ===
+
+#[test]
+fn test_uniform_without_replacement_determinism_and_sort_indices() {
+    let capacity = 16;
+    let batch_size = 8;
+    let chunk_size = 4;
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let ring_cap = capacity + headroom;
+    assert_eq!(headroom, 8);
+    assert_eq!(default_uniform_headroom(3, 4), 6);
+    assert_eq!(default_uniform_headroom(64, 32), 64);
+
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    for pos in 0..capacity {
+        let bytes = (pos as u32).to_le_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.slot_mut(pos, 0), 4) };
+    }
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+    for chunk in 0..(capacity / chunk_size) {
+        committed.commit(chunk * chunk_size, chunk_size);
+    }
+
+    let u1 = Uniform::new(vec![4], batch_size, capacity, chunk_size, headroom, false, Some(42));
+    let u2 = Uniform::new(vec![4], batch_size, capacity, chunk_size, headroom, false, Some(42));
+    let u_sorted = Uniform::new(vec![4], batch_size, capacity, chunk_size, headroom, true, Some(42));
+
+    let (v1, wake1) = u1.sample(&ring, &claimed, &committed);
+    let (v2, _) = u2.sample(&ring, &claimed, &committed);
+    assert!(wake1);
+    assert!(!u1.release_previous(&claimed));
+    assert_eq!(claimed.write_limit(), capacity + headroom);
+
+    let k1 = v1.keys.as_ref().unwrap();
+    let k2 = v2.keys.as_ref().unwrap();
+    assert_eq!(k1, k2, "same seed must produce identical draws");
+    let mut unique = k1.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), batch_size, "draws must be without replacement");
+    assert_ne!(k1, &unique, "default sort_indices=false should be shuffled");
+
+    let probs = v1.probabilities.as_ref().unwrap();
+    assert_eq!(probs.len(), batch_size);
+    assert!(probs.iter().all(|&p| (p - 1.0 / 16.0).abs() < 1e-12));
+    assert!(v1.priorities.is_none());
+
+    // Payload bytes must match drawn keys.
+    let bytes = unsafe { std::slice::from_raw_parts(v1.arrays[0].0 as *const u8, v1.arrays[0].1) };
+    let vals: Vec<u64> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as u64)
+        .collect();
+    assert_eq!(&vals, k1);
+
+    let (vs, _) = u_sorted.sample(&ring, &claimed, &committed);
+    let ks = vs.keys.as_ref().unwrap();
+    let mut ks_sorted = ks.clone();
+    ks_sorted.sort_unstable();
+    assert_eq!(ks, &ks_sorted, "sort_indices=true must be ascending");
+}
+
+#[test]
+fn test_uniform_safe_start_headroom_and_write_limit_wrap() {
+    let capacity = 8;
+    let batch_size = 2;
+    let chunk_size = 2;
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let ring_cap = capacity + headroom;
+    assert_eq!(headroom, 2);
+    assert_eq!(ring_cap, 10);
+
+    let ring = RingBuffer::new(vec![4], ring_cap);
+    let claimed = Claimed::new(capacity, chunk_size, ring_cap);
+    let committed = Committed::new(chunk_size, ring_cap);
+    let uniform = Uniform::new(vec![4], batch_size, capacity, chunk_size, headroom, true, Some(7));
+
+    assert!(!uniform.is_ready(&claimed, &committed));
+    assert_eq!(uniform.live_size(&claimed, &committed), 0);
+
+    // Fill logical capacity [0..8).
+    for pos in 0..8 {
+        let bytes = (pos as u32).to_le_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.slot_mut(pos % ring_cap, 0), 4) };
+    }
+    for chunk in 0..4 {
+        committed.commit(chunk * 2, 2);
+    }
+    assert!(uniform.is_ready(&claimed, &committed));
+    assert_eq!(uniform.live_size(&claimed, &committed), 8);
+
+    // First sample advances write_limit from 8 to max(8 + 2, 8) = 10.
+    let (v0, wake0) = uniform.sample(&ring, &claimed, &committed);
+    assert!(wake0);
+    assert_eq!(claimed.write_limit(), 10);
+    assert!(v0.keys.unwrap().iter().all(|&k| k < 8));
+
+    // Repeating sample at unchanged head does not advance write_limit again.
+    let (_v0b, wake0b) = uniform.sample(&ring, &claimed, &committed);
+    assert!(!wake0b);
+
+    // Write next chunk [8..10) into headroom slots, wrapping next sample's safe_start to 2.
+    for pos in 8..10 {
+        let bytes = (pos as u32).to_le_bytes();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ring.slot_mut(pos % ring_cap, 0), 4) };
+    }
+    committed.commit(8, 2);
+    assert_eq!(uniform.live_size(&claimed, &committed), 8);
+
+    let (v1, wake1) = uniform.sample(&ring, &claimed, &committed);
+    assert!(wake1);
+    assert_eq!(claimed.write_limit(), 12);
+    assert_eq!(uniform.live_size(&claimed, &committed), 8);
+    assert!(v1.keys.unwrap().iter().all(|&k| (2..10).contains(&k)));
 }

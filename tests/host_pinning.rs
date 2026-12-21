@@ -21,7 +21,7 @@ use echo::host_pinning::resolve::{
 use echo::host_pinning::{pin_all, unpin_all, CudaApi, PinError, Region, RegisterFn, CUDA_SUCCESS};
 use echo::rate_limiter::Unconstrained;
 use echo::ring_buf::RingBuffer;
-use echo::sampler::Fifo;
+use echo::sampler::{default_uniform_headroom, Fifo, Uniform};
 use echo::store::Store;
 
 // ===========================================================================
@@ -396,6 +396,60 @@ fn store_pin_with_registers_rolls_back_and_unregisters_on_drop() {
     ];
     let mut store = Store::new(specs, 2, 4, Fifo::new(2), Unconstrained, None);
     store.pin_with(api).expect_err("the third array should fail");
+
+    let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
+    assert_eq!(after_rollback.len(), 2);
+    drop(store);
+    assert_eq!(UNREGISTERED.with(|c| c.borrow().clone()), after_rollback);
+}
+
+#[test]
+fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters() {
+    let api = stub_api(stub_register_ok);
+    let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![32], 4)];
+    let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
+    let batch_size = 2;
+    let capacity = 8;
+    let chunk_size = 2;
+    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let sampler = Uniform::new(slot_bytes, batch_size, capacity, chunk_size, headroom, false, Some(1));
+    let mut store = Store::new(specs, batch_size, capacity, sampler, Unconstrained, None);
+
+    store
+        .pin_with(api)
+        .expect("uniform staging registration should succeed");
+
+    let registered = REGISTERED.with(|c| c.borrow().clone());
+    assert_eq!(registered.len(), 4, "2 ping-pong banks * 2 arrays");
+    assert!(UNREGISTERED.with(|c| c.borrow().is_empty()));
+
+    // Verify returned views come from the registered staging regions.
+    let a0 = [1u8; 64];
+    let b0 = [2u8; 128];
+    let a1 = [3u8; 64];
+    let b1 = [4u8; 128];
+    store.insert_sync(&[&a0[..], &b0[..]]);
+    store.insert_sync(&[&a1[..], &b1[..]]);
+    let v1 = store.try_sample().unwrap();
+    let v2 = store.try_sample().unwrap();
+    for view in [&v1, &v2] {
+        for &(ptr, _) in &view.arrays {
+            assert!(registered.contains(&ptr), "view ptr must be a pinned staging buffer");
+        }
+    }
+
+    drop(v1);
+    drop(v2);
+    drop(store);
+    assert_eq!(UNREGISTERED.with(|c| c.borrow().clone()), registered);
+
+    // Partial failure on 3rd region rolls back the first 2 and leaves Drop idle.
+    let api = stub_api(stub_register);
+    let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![16], 4)];
+    let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
+    let sampler = Uniform::new(slot_bytes, 2, 8, 2, 2, false, Some(1));
+    let mut store = Store::new(specs, 2, 8, sampler, Unconstrained, None);
+    store.pin_with(api).expect_err("the third staging region should fail");
 
     let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
     assert_eq!(after_rollback.len(), 2);

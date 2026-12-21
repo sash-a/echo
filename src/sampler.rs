@@ -1,11 +1,15 @@
 //! Non-blocking sampling strategies over a `Store`'s `RingBuffer`.
 
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crossbeam_utils::CachePadded;
+use rand::rngs::SmallRng;
+use rand::SeedableRng;
 
 use crate::host_pinning::{CudaApi, PinError};
 use crate::ring_buf::RingBuffer;
+use crate::staging::PingPongStaging;
 use crate::store::{Claimed, Committed, ConsumerView};
 
 /// Strategy owning readiness, batch selection, write-limit advancement, and
@@ -117,6 +121,9 @@ impl Sampler for Fifo {
             ConsumerView {
                 arrays,
                 count: self.batch_size,
+                keys: None,
+                probabilities: None,
+                priorities: None,
             },
             false,
         )
@@ -124,5 +131,158 @@ impl Sampler for Fifo {
 
     fn pin_with(&mut self, ring: &mut RingBuffer, api: CudaApi) -> Result<(), PinError> {
         ring.pin_with(api)
+    }
+}
+
+/// Smallest multiple of `chunk_size` that is `>= max(chunk_size, batch_size)`.
+pub fn default_uniform_headroom(chunk_size: usize, batch_size: usize) -> usize {
+    assert!(chunk_size > 0, "chunk_size must be > 0");
+    let min_headroom = chunk_size.max(batch_size);
+    min_headroom.div_ceil(chunk_size) * chunk_size
+}
+
+/// Without-replacement uniform replay sampler backed by ping-pong staging buffers.
+pub struct Uniform {
+    batch_size: usize,
+    capacity: usize,
+    chunk_size: usize,
+    headroom: usize,
+    sort_indices: bool,
+    staging: PingPongStaging,
+    /// Touched only by the single consumer thread.
+    rng: UnsafeCell<SmallRng>,
+}
+
+impl Uniform {
+    pub fn new(
+        slot_bytes: Vec<usize>,
+        batch_size: usize,
+        capacity: usize,
+        chunk_size: usize,
+        headroom: usize,
+        sort_indices: bool,
+        seed: Option<u64>,
+    ) -> Self {
+        assert!(batch_size > 0, "batch_size must be > 0");
+        assert!(chunk_size > 0, "chunk_size must be > 0");
+        assert!(capacity >= batch_size, "capacity must be >= batch_size");
+        assert!(
+            capacity >= 2 * chunk_size,
+            "capacity must be >= 2 * chunk_size"
+        );
+        assert!(
+            capacity.is_multiple_of(chunk_size),
+            "capacity must be a multiple of chunk_size"
+        );
+        assert!(
+            headroom > 0 && headroom.is_multiple_of(chunk_size),
+            "headroom must be > 0 and a multiple of chunk_size"
+        );
+
+        let rng = match seed {
+            Some(s) => SmallRng::seed_from_u64(s),
+            None => rand::make_rng(),
+        };
+
+        Self {
+            batch_size,
+            capacity,
+            chunk_size,
+            headroom,
+            sort_indices,
+            staging: PingPongStaging::new(slot_bytes, batch_size),
+            rng: UnsafeCell::new(rng),
+        }
+    }
+
+    #[inline]
+    fn safe_window(&self, claimed: &Claimed, committed: &Committed) -> (usize, usize) {
+        let wl = claimed.write_limit();
+        let h = committed.head();
+        let safe_start = wl
+            .saturating_sub(claimed.ring_capacity())
+            .max(h.saturating_sub(self.capacity));
+        (safe_start, h)
+    }
+}
+
+// Safety: `rng` and `staging` are touched exclusively by the single consumer thread.
+unsafe impl Sync for Uniform {}
+// Safety: all fields are owned and safe to transfer across threads.
+unsafe impl Send for Uniform {}
+
+impl Sampler for Uniform {
+    #[inline]
+    fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
+    #[inline]
+    fn headroom(&self) -> usize {
+        self.headroom
+    }
+
+    #[inline]
+    fn is_ready(&self, claimed: &Claimed, committed: &Committed) -> bool {
+        self.live_size(claimed, committed) >= self.batch_size
+    }
+
+    #[inline]
+    fn live_size(&self, claimed: &Claimed, committed: &Committed) -> usize {
+        let (safe_start, h) = self.safe_window(claimed, committed);
+        h.saturating_sub(safe_start)
+    }
+
+    #[inline]
+    fn release_previous(&self, _claimed: &Claimed) -> bool {
+        false
+    }
+
+    fn sample(
+        &self,
+        ring: &RingBuffer,
+        claimed: &Claimed,
+        committed: &Committed,
+    ) -> (ConsumerView, bool) {
+        let (safe_start, h) = self.safe_window(claimed, committed);
+        let live = h.saturating_sub(safe_start);
+        debug_assert!(live >= self.batch_size);
+
+        let rng = unsafe { &mut *self.rng.get() };
+        let mut offsets: Vec<usize> = rand::seq::index::sample(rng, live, self.batch_size).into_vec();
+        if self.sort_indices {
+            offsets.sort_unstable();
+        }
+
+        let ring_cap = ring.capacity();
+        let mut keys = Vec::with_capacity(self.batch_size);
+        let mut slots = Vec::with_capacity(self.batch_size);
+        for offset in offsets {
+            let pos = safe_start + offset;
+            keys.push(pos as u64);
+            slots.push(pos % ring_cap);
+        }
+
+        let arrays = self.staging.gather(ring, &slots);
+        let probabilities = vec![1.0 / (live as f64); self.batch_size];
+
+        // Advance write limit only after gathering so staging reads stay disjoint.
+        let new_wl = h.saturating_add(self.headroom).max(self.capacity);
+        let wake_producers = claimed.advance_write_limit(new_wl);
+
+        (
+            ConsumerView {
+                arrays,
+                count: self.batch_size,
+                keys: Some(keys),
+                probabilities: Some(probabilities),
+                priorities: None,
+            },
+            wake_producers,
+        )
+    }
+
+    fn pin_with(&mut self, _ring: &mut RingBuffer, api: CudaApi) -> Result<(), PinError> {
+        self.staging.pin_with(api)
     }
 }
