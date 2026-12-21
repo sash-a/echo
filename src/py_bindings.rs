@@ -14,7 +14,7 @@ use crate::array_spec::ArraySpec;
 use crate::ingress::DrainerPool;
 use crate::metrics::Metrics;
 use crate::rate_limiter::Unconstrained;
-use crate::sampler::Fifo;
+use crate::sampler::{default_uniform_headroom, Fifo, Sampler, Uniform};
 use crate::store::{Store, StoreOps};
 use crate::transport::{self, TcpTransport};
 
@@ -31,6 +31,42 @@ impl PyTcpTransport {
     fn new(port: u16, num_threads: usize) -> Self {
         Self { port, num_threads }
     }
+}
+
+/// Configuration for the zero-copy blocking FIFO queue sampler.
+#[pyclass(name = "Fifo", frozen)]
+pub struct PyFifo;
+
+#[pymethods]
+impl PyFifo {
+    #[new]
+    fn new() -> Self {
+        Self
+    }
+}
+
+/// Configuration for the without-replacement uniform replay sampler.
+#[pyclass(name = "Uniform", frozen, get_all)]
+pub struct PyUniform {
+    pub sort_indices: bool,
+    pub seed: Option<u64>,
+}
+
+#[pymethods]
+impl PyUniform {
+    #[new]
+    #[pyo3(signature = (sort_indices = false, seed = None))]
+    fn new(sort_indices: bool, seed: Option<u64>) -> Self {
+        Self { sort_indices, seed }
+    }
+}
+
+enum SamplerConfig {
+    Fifo,
+    Uniform {
+        sort_indices: bool,
+        seed: Option<u64>,
+    },
 }
 
 /// Histogram percentiles (ns) exposed to Python. Mirrors
@@ -66,24 +102,60 @@ impl From<crate::metrics::HistSnapshot> for PyHistSnapshot {
 /// The histogram fields and CAS counters are populated only when the
 /// `detailed-metrics` build feature is enabled; otherwise they come back as
 /// zero-valued `HistSnapshot`s / zero counters.
-#[pyclass(name = "SampleInfo", frozen, get_all)]
+#[pyclass(name = "SampleInfo", frozen)]
 pub struct PySampleInfo {
     // --- always on (health) ---
+    #[pyo3(get)]
     pub store_size: usize,
+    #[pyo3(get)]
     pub active_connections: usize,
+    #[pyo3(get)]
     pub queue_depth_sum: usize,
+    #[pyo3(get)]
     pub queue_depth_max: usize,
+    #[pyo3(get)]
     pub push_blocked_count: u64,
+    #[pyo3(get)]
     pub samples_inserted_total: u64,
+    #[pyo3(get)]
     pub notify_count: u64,
 
     // --- detailed (zero unless feature enabled) ---
+    #[pyo3(get)]
     pub cas_success_total: u64,
+    #[pyo3(get)]
     pub cas_failure_total: u64,
+    #[pyo3(get)]
     pub reservation_retries_total: u64,
+    #[pyo3(get)]
     pub drain_round: PyHistSnapshot,
+    #[pyo3(get)]
     pub memcpy: PyHistSnapshot,
+    #[pyo3(get)]
     pub queue_dwell: PyHistSnapshot,
+
+    // --- replay metadata (None on Fifo) ---
+    keys: Option<Py<PyArray1<u64>>>,
+    probabilities: Option<Py<PyArray1<f64>>>,
+    priorities: Option<Py<PyArray1<f64>>>,
+}
+
+#[pymethods]
+impl PySampleInfo {
+    #[getter]
+    fn keys(&self, py: Python<'_>) -> Option<Py<PyArray1<u64>>> {
+        self.keys.as_ref().map(|a| a.clone_ref(py))
+    }
+
+    #[getter]
+    fn probabilities(&self, py: Python<'_>) -> Option<Py<PyArray1<f64>>> {
+        self.probabilities.as_ref().map(|a| a.clone_ref(py))
+    }
+
+    #[getter]
+    fn priorities(&self, py: Python<'_>) -> Option<Py<PyArray1<f64>>> {
+        self.priorities.as_ref().map(|a| a.clone_ref(py))
+    }
 }
 
 /// Return type of `_Server.sample()`: per-array uint8 views + a SampleInfo.
@@ -100,23 +172,109 @@ pub struct PyServer {
 #[pymethods]
 impl PyServer {
     #[new]
-    #[pyo3(signature = (shapes, dtype_sizes, batch_size, transport=None, num_buffers=3, num_drainers=8, producer_queue_size=8, pin_host_memory=false))]
+    #[pyo3(signature = (
+        shapes,
+        dtype_sizes,
+        batch_size,
+        transport = None,
+        num_buffers = None,
+        num_drainers = 8,
+        producer_queue_size = 8,
+        pin_host_memory = false,
+        capacity = None,
+        chunk_size = None,
+        write_headroom = None,
+        sampler = None,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         shapes: Vec<Vec<usize>>,
         dtype_sizes: Vec<usize>,
-        batch_size: usize,
+        batch_size: i64,
         transport: Option<&Bound<'_, PyAny>>,
-        num_buffers: usize,
+        num_buffers: Option<i64>,
         num_drainers: usize,
         producer_queue_size: usize,
         pin_host_memory: bool,
+        capacity: Option<i64>,
+        chunk_size: Option<i64>,
+        write_headroom: Option<i64>,
+        sampler: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if shapes.len() != dtype_sizes.len() {
             return Err(PyValueError::new_err(
                 "shapes and dtype_sizes must have same length",
             ));
+        }
+        if batch_size <= 0 {
+            return Err(PyValueError::new_err("batch_size must be > 0"));
+        }
+        let batch_size = batch_size as usize;
+
+        let sampler_cfg = match sampler {
+            None => SamplerConfig::Fifo,
+            Some(s) if s.cast::<PyFifo>().is_ok() => SamplerConfig::Fifo,
+            Some(s) => {
+                let u = s
+                    .cast::<PyUniform>()
+                    .map_err(|_| PyValueError::new_err("sampler must be Fifo or Uniform"))?;
+                let u = u.borrow();
+                SamplerConfig::Uniform {
+                    sort_indices: u.sort_indices,
+                    seed: u.seed,
+                }
+            }
+        };
+
+        let capacity = match (capacity, num_buffers) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "cannot specify both capacity and num_buffers",
+                ));
+            }
+            (Some(c), None) => {
+                if c <= 0 {
+                    return Err(PyValueError::new_err("capacity must be > 0"));
+                }
+                c as usize
+            }
+            (None, nb) => {
+                let nb = nb.unwrap_or(3);
+                if nb < 2 {
+                    return Err(PyValueError::new_err("num_buffers must be >= 2"));
+                }
+                batch_size
+                    .checked_mul(nb as usize)
+                    .ok_or_else(|| PyValueError::new_err("capacity overflow"))?
+            }
+        };
+
+        let default_chunk = match sampler_cfg {
+            SamplerConfig::Fifo => batch_size,
+            SamplerConfig::Uniform { .. } => 64.min(batch_size),
+        };
+        let chunk_size = match chunk_size {
+            Some(cs) if cs <= 0 => return Err(PyValueError::new_err("chunk_size must be > 0")),
+            Some(cs) => cs as usize,
+            None => default_chunk,
+        };
+
+        if capacity < batch_size {
+            return Err(PyValueError::new_err(format!(
+                "capacity ({capacity}) must be >= batch_size ({batch_size})"
+            )));
+        }
+        if capacity < 2 * chunk_size {
+            return Err(PyValueError::new_err(format!(
+                "capacity ({capacity}) must be >= 2 * chunk_size ({})",
+                2 * chunk_size
+            )));
+        }
+        if !capacity.is_multiple_of(chunk_size) {
+            return Err(PyValueError::new_err(format!(
+                "capacity ({capacity}) must be a multiple of chunk_size ({chunk_size})"
+            )));
         }
 
         let specs: Vec<ArraySpec> = shapes
@@ -124,65 +282,86 @@ impl PyServer {
             .zip(dtype_sizes)
             .map(|(shape, dtype_size)| ArraySpec::new(shape, dtype_size))
             .collect();
+        let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
         let transport_specs = specs.clone();
-
-        let capacity = batch_size * num_buffers;
         let metrics = Metrics::new(num_drainers);
-        let mut store = Store::new(
-            specs,
-            batch_size,
-            capacity,
-            Fifo::new(batch_size),
-            Unconstrained,
-            Some(metrics.clone()),
-        );
 
-        // The guarantee: if this constructor returns, every ring buffer is
-        // registered. Anything short of that raises, so a workload can never be
-        // measured against a pinning path that silently did nothing.
-        if pin_host_memory {
-            // Holding the GIL across a CUDA call would also let echo deadlock
-            // against a thread that holds a CUDA lock and wants the GIL.
-            let roots = cuda_vendor_roots(py);
-            py.detach(|| store.pin_host_memory(&roots))
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        }
-        let store = Arc::new(store);
-
-        // Drainer pool + transport are only needed when there's a network
-        // transport; in-process submit() skips both and writes directly.
-        let (drainer_pool, boxed_transport) = match transport {
-            Some(t) => {
-                let pool = Arc::new(DrainerPool::new(
-                    store.clone(),
+        match sampler_cfg {
+            SamplerConfig::Fifo => {
+                if chunk_size != batch_size {
+                    return Err(PyValueError::new_err(format!(
+                        "chunk_size ({chunk_size}) must equal batch_size ({batch_size}) for Fifo"
+                    )));
+                }
+                if write_headroom.is_some() {
+                    return Err(PyValueError::new_err(
+                        "write_headroom is not supported for Fifo",
+                    ));
+                }
+                let store = Store::new(
+                    specs,
+                    batch_size,
+                    capacity,
+                    Fifo::new(batch_size),
+                    Unconstrained,
+                    Some(metrics.clone()),
+                );
+                build_py_server(
+                    py,
+                    store,
+                    transport,
+                    transport_specs,
                     num_drainers,
                     producer_queue_size,
-                    metrics.clone(),
-                ));
-                let boxed: Box<dyn transport::Transport> =
-                    if let Ok(tcp) = t.cast::<PyTcpTransport>() {
-                        let tcp = tcp.borrow();
-                        Box::new(TcpTransport::new(
-                            tcp.num_threads,
-                            pool.clone(),
-                            transport_specs,
-                            tcp.port,
-                        ))
-                    } else {
-                        return Err(PyValueError::new_err("transport must be TcpTransport"));
-                    };
-                (Some(pool), Some(boxed))
+                    pin_host_memory,
+                    metrics,
+                )
             }
-            None => (None, None),
-        };
-        let store: Arc<dyn StoreOps> = store;
-
-        Ok(Self {
-            store,
-            drainer_pool,
-            transport: boxed_transport,
-            metrics,
-        })
+            SamplerConfig::Uniform { sort_indices, seed } => {
+                let headroom = match write_headroom {
+                    Some(wh) if wh <= 0 => {
+                        return Err(PyValueError::new_err("write_headroom must be > 0"));
+                    }
+                    Some(wh) => {
+                        let wh = wh as usize;
+                        if !wh.is_multiple_of(chunk_size) {
+                            return Err(PyValueError::new_err(format!(
+                                "write_headroom ({wh}) must be a multiple of chunk_size ({chunk_size})"
+                            )));
+                        }
+                        wh
+                    }
+                    None => default_uniform_headroom(chunk_size, batch_size),
+                };
+                let sampler = Uniform::new(
+                    slot_bytes,
+                    batch_size,
+                    capacity,
+                    chunk_size,
+                    headroom,
+                    sort_indices,
+                    seed,
+                );
+                let store = Store::new(
+                    specs,
+                    batch_size,
+                    capacity,
+                    sampler,
+                    Unconstrained,
+                    Some(metrics.clone()),
+                );
+                build_py_server(
+                    py,
+                    store,
+                    transport,
+                    transport_specs,
+                    num_drainers,
+                    producer_queue_size,
+                    pin_host_memory,
+                    metrics,
+                )
+            }
+        }
     }
 
     /// Start the transport (bind port, begin accepting connections).
@@ -239,6 +418,11 @@ impl PyServer {
             drain_round: self.metrics.drain_round_aggregate().into(),
             memcpy: self.metrics.memcpy_aggregate().into(),
             queue_dwell: self.metrics.queue_dwell_aggregate().into(),
+            keys: cv.keys.map(|v| PyArray1::from_vec(py, v).unbind()),
+            probabilities: cv
+                .probabilities
+                .map(|v| PyArray1::from_vec(py, v).unbind()),
+            priorities: cv.priorities.map(|v| PyArray1::from_vec(py, v).unbind()),
         };
         let info = Py::new(py, info)?;
 
@@ -273,6 +457,64 @@ impl PyServer {
         }
         self.store.shutdown();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_py_server<S: Sampler + 'static>(
+    py: Python<'_>,
+    mut store: Store<S, Unconstrained>,
+    transport: Option<&Bound<'_, PyAny>>,
+    transport_specs: Vec<ArraySpec>,
+    num_drainers: usize,
+    producer_queue_size: usize,
+    pin_host_memory: bool,
+    metrics: Arc<Metrics>,
+) -> PyResult<PyServer> {
+    // The guarantee: if this constructor returns, every ring buffer is
+    // registered. Anything short of that raises, so a workload can never be
+    // measured against a pinning path that silently did nothing.
+    if pin_host_memory {
+        // Holding the GIL across a CUDA call would also let echo deadlock
+        // against a thread that holds a CUDA lock and wants the GIL.
+        let roots = cuda_vendor_roots(py);
+        py.detach(|| store.pin_host_memory(&roots))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    }
+    let store = Arc::new(store);
+
+    // Drainer pool + transport are only needed when there's a network
+    // transport; in-process submit() skips both and writes directly.
+    let (drainer_pool, boxed_transport) = match transport {
+        Some(t) => {
+            let pool = Arc::new(DrainerPool::new(
+                store.clone(),
+                num_drainers,
+                producer_queue_size,
+                metrics.clone(),
+            ));
+            let boxed: Box<dyn transport::Transport> = if let Ok(tcp) = t.cast::<PyTcpTransport>() {
+                let tcp = tcp.borrow();
+                Box::new(TcpTransport::new(
+                    tcp.num_threads,
+                    pool.clone(),
+                    transport_specs,
+                    tcp.port,
+                ))
+            } else {
+                return Err(PyValueError::new_err("transport must be TcpTransport"));
+            };
+            (Some(pool), Some(boxed))
+        }
+        None => (None, None),
+    };
+    let store: Arc<dyn StoreOps> = store;
+
+    Ok(PyServer {
+        store,
+        drainer_pool,
+        transport: boxed_transport,
+        metrics,
+    })
 }
 
 /// CUDA vendor package directories, for rung 2 of the resolution ladder. This

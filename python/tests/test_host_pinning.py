@@ -25,7 +25,7 @@ import textwrap
 import numpy as np
 import pytest
 
-from echo import Server
+from echo import Server, Uniform
 
 CUDA_SUCCESS = 0
 CUDA_HOST_REGISTER_PORTABLE = 0x01
@@ -335,3 +335,34 @@ class TestPinningOnGpu:
             finally:
                 server.close()
                 del server
+
+    def test_uniform_pins_staging_buffers_and_unregisters_on_drop(self):
+        server = Server(
+            EXAMPLE,
+            batch_size=4,
+            capacity=16,
+            chunk_size=4,
+            sampler=Uniform(seed=0),
+            pin_host_memory=True,
+        )
+        addresses: list[int] = []
+        sample = None
+        try:
+            for _ in range(8):
+                server.submit({k: v.copy() for k, v in EXAMPLE.items()})
+            sample = server.sample()
+            assert sample is not None
+            for name in sorted(sample.batch):
+                address = sample.batch[name].ctypes.data
+                addresses.append(address)
+                code, flags = registration_flags(address)
+                assert code == CUDA_SUCCESS, f"{name} staging view is not registered"
+                assert flags & CUDA_HOST_REGISTER_PORTABLE
+        finally:
+            server.close()
+            del sample
+            del server
+
+        for address in addresses:
+            code, _ = registration_flags(address)
+            assert code != CUDA_SUCCESS, "staging buffer should be unregistered on drop"
