@@ -75,6 +75,7 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Guides:
+      - Replay buffers & rate limiters: guides/replay-buffers.md
       - Zero-copy batches: guides/zero-copy.md
       - Transports: guides/transports.md
       - TrajectoryAccumulator: guides/trajectory-accumulator.md
@@ -83,6 +84,7 @@ nav:
       - Host-memory pinning: guides/host-memory-pinning.md
   - Python API:
       - Server: api/server.md
+      - Samplers & rate limiters: api/samplers.md
       - Clients: api/clients.md
       - Transports: api/transports.md
       - TrajectoryAccumulator: api/trajectory-accumulator.md
@@ -92,7 +94,7 @@ nav:
       - Store: design/store.md
       - Ring buffer: design/ring-buffer.md
       - Ingress & drainers: design/ingress.md
-      - Selector: design/selector.md
+      - Sampler & rate limiter: design/sampler.md
       - Transport: design/transport.md
       - Host-memory pinning: design/host-pinning.md
   - Development: development.md

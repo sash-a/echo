@@ -37,14 +37,15 @@ pytree-agnostic.
 
 ## Features
 
-- Lockfree ring buffer, pre-allocated (no copies after ingress)
-- Extensible transports, ships with a custom TCP protocol (extendible to RDMA, gRPC, etc)
+- Lockfree ring buffer, pre-allocated (`Fifo` stays strictly zero-copy; `Uniform` and `Prioritised` gather into two ping-pong staging buffers)
+- Extensible transports, ships with TCP v2 (optional priority framing negotiated in handshake; extendible to RDMA, gRPC, etc)
 - Pytree-shaped samples (nested dicts/tuples of numpy arrays) via optree
 - Zero-copy batches: `sample()` returns numpy views into Rust-owned memory
 - GIL released while waiting for batches
-- FIFO sampling (with more strategies planned)
+- `Fifo`, `Uniform`, and `Prioritised` replay samplers (without replacement, consumer-owned `SumTree`, actor/learner `update_priorities`)
+- `MinSize` and `SampleToInsertRatio` rate limiters
 - Detailed metrics exposed per batch
-- Optional CUDA [host-memory pinning](https://instadeepai.github.io/echo/guides/host-memory-pinning/) so H2D copies are real DMA transfers, not driver-staged
+- Optional CUDA [host-memory pinning](https://instadeepai.github.io/echo/guides/host-memory-pinning/) so H2D copies are real DMA transfers (`RingBuffer` for `Fifo`; `2 * batch_size * bytes_per_sample` ping-pong staging buffers for `Uniform`/`Prioritised`)
 
 ## Example
 

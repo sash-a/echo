@@ -10,6 +10,12 @@ and per-leaf shape/dtype**, and every `client.send(...)` call must pass a
 pytree with those exact shapes too. Mismatches are rejected at handshake
 (by the client) or produce a hard size error inside `send()`.
 
+Pass [`sampler`](samplers.md) (`Fifo`, `Uniform`, or `Prioritised`) and
+[`rate_limiter`](samplers.md#rate-limiters) (`MinSize` or
+`SampleToInsertRatio`) along with `capacity`, `chunk_size`, and optional
+`write_headroom` to configure replay behaviour. See the
+[Replay buffers & rate limiters guide](../guides/replay-buffers.md).
+
 ::: echo.server.Server
 
 ::: echo.server.Sample
