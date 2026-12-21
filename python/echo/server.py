@@ -29,8 +29,10 @@ class Server:
             ``capacity`` is omitted; mutually exclusive with ``capacity``)
         num_drainers: Number of threads draining from producer queues
         producer_queue_size: Per-connection queue size
-        pin_host_memory: CUDA-page-lock the sampler's DMA source buffers (ring
-            buffers for ``Fifo``, ping-pong staging buffers for ``Uniform``).
+        pin_host_memory: CUDA-page-lock the sampler's DMA source buffers so a
+            downstream H2D copy is a real DMA transfer instead of a staging
+            copy (ring buffers for ``Fifo``; the two ping-pong staging buffers,
+            ``2 * batch_size * bytes_per_sample``, for ``Uniform``).
         capacity: Logical item capacity (mutually exclusive with ``num_buffers``)
         chunk_size: Claim/commit chunk size (defaults to ``batch_size`` for
             ``Fifo``, ``min(64, batch_size)`` for ``Uniform``)
@@ -45,11 +47,11 @@ class Server:
             be page-locked.
 
     Lifetime: the numpy arrays returned by ``sample()`` are views into
-    Rust-owned ring-buffer memory. They are invalidated as soon as the next
-    batch reuses those slots, and the memory is freed when this Server is
-    garbage-collected. Don't keep references to a batch beyond the next
-    sample() call without ``np.copy``, and don't drop the Server while you
-    still hold sample arrays.
+    Rust-owned memory (ring buffers for ``Fifo``, ping-pong staging buffers for
+    ``Uniform``). They are invalidated as soon as the next batch reuses those
+    buffers, and the memory is freed when this Server is garbage-collected.
+    Don't keep references to a batch beyond the next sample() call without
+    ``np.copy``, and don't drop the Server while you still hold sample arrays.
     """
 
     def __init__(

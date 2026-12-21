@@ -470,7 +470,7 @@ fn build_py_server<S: Sampler + 'static>(
     pin_host_memory: bool,
     metrics: Arc<Metrics>,
 ) -> PyResult<PyServer> {
-    // The guarantee: if this constructor returns, every ring buffer is
+    // The guarantee: if this constructor returns, every DMA source buffer is
     // registered. Anything short of that raises, so a workload can never be
     // measured against a pinning path that silently did nothing.
     if pin_host_memory {

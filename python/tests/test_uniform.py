@@ -135,7 +135,7 @@ class TestUniformSampling:
         finally:
             server.close()
 
-        expected = draws * batch_size / capacity  # 200 per slot
+        expected = draws * batch_size / capacity  # 200 per item
         chi2 = float(np.sum((counts - expected) ** 2 / expected))
         # df = 15: 99.9% critical value is ~37.7.
         assert chi2 < 45.0, f"chi-squared={chi2:.2f} too high for counts={counts.tolist()}"

@@ -455,9 +455,26 @@ async fn test_uniform_blocks_at_capacity_then_advances_across_headroom() {
     store.insert(&[&a9[..], &b9[..]]).await;
     assert_eq!(store.size(), 8);
 
+    // 11th insert must block at headroom limit until the next sample() advances write_limit.
+    let s2 = store.clone();
+    let blocked_headroom = tokio::spawn(async move {
+        let (a, b) = encode_tagged(10);
+        s2.insert(&[&a[..], &b[..]]).await;
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !blocked_headroom.is_finished(),
+        "producer should block when headroom is full"
+    );
+
     let v1 = store.try_sample().expect("second batch ready");
     verify_tagged_view(&v1, 2);
     assert!(v1.keys.unwrap().iter().all(|&k| (2..10).contains(&k)));
+
+    tokio::time::timeout(Duration::from_secs(2), blocked_headroom)
+        .await
+        .expect("producer should wake after second sample() advances write_limit")
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
