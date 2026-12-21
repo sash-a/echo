@@ -26,11 +26,6 @@ pub trait Sampler: Send + Sync {
     /// Extra slots allocated beyond logical capacity in the backing ring.
     fn headroom(&self) -> usize;
 
-    /// Whether this sampler accepts per-sample priorities.
-    fn has_priorities(&self) -> bool {
-        false
-    }
-
     /// Store an optional initial priority for a claimed, uncommitted slot.
     fn write_initial_priority(&self, _slot: usize, _priority: Option<f64>) {}
 
@@ -553,11 +548,6 @@ impl Sampler for Prioritised {
     #[inline]
     fn headroom(&self) -> usize {
         self.headroom
-    }
-
-    #[inline]
-    fn has_priorities(&self) -> bool {
-        true
     }
 
     #[inline]

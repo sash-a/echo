@@ -232,6 +232,7 @@ class TestReplayConfigValidation:
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": 0, "sampler": Uniform()},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": -4, "sampler": Uniform()},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": 6, "sampler": Uniform()},
+            {"batch_size": 1 << 62, "num_buffers": 3, "write_headroom": 1 << 62, "sampler": Uniform()},
             {"batch_size": 4, "sampler": "uniform"},
         ],
     )

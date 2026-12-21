@@ -166,6 +166,8 @@ class Server:
                 (``Prioritised`` only; defaults to the highest priority seen so
                 far, starting at 1.0).
         """
+        if priority is not None and isinstance(priority, (bool, np.bool_)):
+            raise ValueError("priority must not be a bool")
         leaves, _ = optree.tree_flatten(data)
         self._server.submit([leaf.tobytes() for leaf in leaves], priority=priority)
 
