@@ -339,20 +339,20 @@ class TestRateLimiterValidation:
 
 
 @pytest.mark.parametrize(
-    "sampler_factory",
+    "sampler",
     [
-        lambda: Fifo(),
-        lambda: Uniform(seed=11),
-        lambda: Prioritised(priority_exponent=0.5, seed=11),
+        Fifo(),
+        Uniform(seed=11),
+        Prioritised(priority_exponent=0.5, seed=11),
     ],
     ids=["fifo", "uniform", "prioritised"],
 )
 @pytest.mark.parametrize(
-    "limiter_factory",
+    "limiter",
     [
-        lambda: None,
-        lambda: MinSize(min_size_to_sample=8),
-        lambda: SampleToInsertRatio(
+        None,
+        MinSize(min_size_to_sample=8),
+        SampleToInsertRatio(
             samples_per_insert=1.0,
             min_size_to_sample=8,
             error_buffer=4.0,
@@ -360,11 +360,7 @@ class TestRateLimiterValidation:
     ],
     ids=["unconstrained", "min_size", "sample_to_insert_ratio"],
 )
-def test_all_sampler_and_rate_limiter_combinations_end_to_end(
-    sampler_factory, limiter_factory
-):
-    sampler = sampler_factory()
-    limiter = limiter_factory()
+def test_all_sampler_and_rate_limiter_combinations_end_to_end(sampler, limiter):
     kwargs = {"capacity": 16, "sampler": sampler, "rate_limiter": limiter}
     if not isinstance(sampler, Fifo):
         kwargs["chunk_size"] = 4
@@ -384,15 +380,10 @@ def test_all_sampler_and_rate_limiter_combinations_end_to_end(
             assert sample.info.probabilities is None
             assert sample.info.priorities is None
             np.testing.assert_array_equal(sample.batch["id"].flatten(), [0, 1, 2, 3])
-        elif isinstance(sampler, Uniform):
-            assert sample.info.keys is not None and len(sample.info.keys) == 4
-            assert sample.info.probabilities is not None
-            assert sample.info.priorities is None
-            assert sample.info.store_size == 8
         else:
             assert sample.info.keys is not None and len(sample.info.keys) == 4
             assert sample.info.probabilities is not None
-            assert sample.info.priorities is not None
+            assert (sample.info.priorities is not None) == isinstance(sampler, Prioritised)
             assert sample.info.store_size == 8
     finally:
         server.close()

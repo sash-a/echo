@@ -36,7 +36,7 @@ but report `0` / empty `HistSnapshot`.
 |---|---|
 | `active_connections` | Currently-open transport connections. |
 | `push_blocked_count` | Times `SampleSender::push*` hit a full SPSC queue. |
-| `queue_depth_sum` | Sum of a drainer's SPSC queue depths at the start of the last drain round. |
+| `queue_depth_sum` | Sum of all drainers' SPSC queue depths at the start of the last drain round. |
 | `queue_depth_max` | Max single-queue depth observed in the last drain round across all drainers. Equal to `producer_queue_size` means at least one queue was full. |
 
 ## Consumer side
@@ -44,7 +44,7 @@ but report `0` / empty `HistSnapshot`.
 | Metric | What it measures |
 |---|---|
 | `store_size` | Committed-but-unsampled count for `Fifo`; live committed window size (`h - safe_start`) for `Uniform` and `Prioritised`. |
-| `notify_count` | Times a drainer notified the consumer when advancing `committed_head` made sampling ready (one per full batch on `Fifo`). |
+| `notify_count` | Times a producer or drainer notified the consumer when advancing `committed_head` made sampling ready (one per full batch on `Fifo`). |
 
 ## Replay metadata (`SampleInfo`)
 

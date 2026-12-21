@@ -139,9 +139,10 @@ where:
 - `min_diff = center - error_buffer`
 - `max_diff = center + error_buffer`
 
-`sample()` also waits until `live_size >= min_size_to_sample`. Construction
-requires `samples_per_insert > 0` (finite) and
-`error_buffer >= max(batch_size, chunk_size * samples_per_insert)`.
+`sample()` also waits until `live_size >= min_size_to_sample`. Bounds are
+validated at `Server(...)` construction: `samples_per_insert > 0` (finite),
+`error_buffer >= max(batch_size, chunk_size * samples_per_insert)` (finite),
+and `center`, `min_diff`, and `max_diff` must remain finite (not overflow).
 
 Auto-`write_headroom` scales up to `ceil(batch_size / samples_per_insert)`
 (rounded up to a multiple of `chunk_size`) so low `samples_per_insert` bursts

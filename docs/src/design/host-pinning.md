@@ -69,8 +69,8 @@ Within one attempt it is all or nothing: if the *n*th buffer is rejected,
 
 With injection, `tests/host_pinning.rs` hands in a stub that fails on a chosen
 region and asserts exact unregister counts and rollback with no GPU. It drives
-`RingBuffer`, `PingPongStaging`, and `Store::pin_with` for `Fifo`, `Uniform`,
-and `Prioritised` through registration and `Drop` with those stubs.
+`RingBuffer` directly and exercises `RingBuffer` (`Fifo`) and `PingPongStaging`
+(`Uniform`, `Prioritised`) through `Store::pin_with` and `Drop` with those stubs.
 
 `CudaApi`'s fields stay private behind `unsafe fn CudaApi::new`, and
 `pin_all` / `unpin_all` remain `unsafe fn` with stated contracts.

@@ -1,8 +1,9 @@
 # Store
 
 `src/store.rs` coordinates the replay buffer. `Store<S: Sampler, L: RateLimiter>`
-owns the pre-allocated [`RingBuffer`](ring-buffer.md), the atomic [`Claimed`]
-and [`Committed`] structs, the [`Sampler`](sampler.md), the `RateLimiter`, and
+owns the pre-allocated [`RingBuffer`](ring-buffer.md), the atomic
+[`Claimed`](#claimed-and-committed) and [`Committed`](#claimed-and-committed)
+structs, the [`Sampler`](sampler.md), the `RateLimiter`, and
 the sole consumer/producer park-wake primitives.
 
 `Store` is monomorphised across the 3 `Sampler`s × 2 `RateLimiter`s (6

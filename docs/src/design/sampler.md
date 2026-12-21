@@ -18,7 +18,9 @@ pub trait Sampler: Send + Sync {
     fn headroom(&self) -> usize;
     fn has_priorities(&self) -> bool { false }
     fn write_initial_priority(&self, _slot: usize, _priority: Option<f64>) {}
-    fn update_priorities(&self, _keys: Vec<u64>, _priorities: Vec<f64>) -> Result<(), &'static str>;
+    fn update_priorities(&self, _keys: Vec<u64>, _priorities: Vec<f64>) -> Result<(), &'static str> {
+        Err("update_priorities is only supported for Prioritised sampler")
+    }
     fn is_ready(&self, claimed: &Claimed, committed: &Committed) -> bool;
     fn live_size(&self, claimed: &Claimed, committed: &Committed) -> usize;
     fn release_previous(&self, claimed: &Claimed) -> bool;

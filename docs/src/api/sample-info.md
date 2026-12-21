@@ -22,7 +22,7 @@ All fields are read-only attributes on a `SampleInfo` instance.
 | `queue_depth_max` | `int` | Max single-queue depth observed in the last drain round, taken across all drainers. |
 | `push_blocked_count` | `int` | Times `SampleSender::push*` hit a full SPSC queue. |
 | `samples_inserted_total` | `int` | Samples moved by the drainer pool from SPSC to store. Does not include `submit()`. |
-| `notify_count` | `int` | Times a drainer woke the consumer when `committed_head` advanced and sampling was ready. |
+| `notify_count` | `int` | Times a producer or drainer woke the consumer when `committed_head` advanced and sampling was ready. |
 
 ### Replay metadata
 
