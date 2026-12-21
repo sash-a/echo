@@ -384,7 +384,7 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
 
     /// Whether the sampler accepts per-sample priorities.
     pub fn has_priorities(&self) -> bool {
-        self.sampler.has_priorities()
+        S::HAS_PRIORITIES
     }
 
     /// Queue priority updates for existing keys (supported on `Prioritised` only).
@@ -468,7 +468,9 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             }
         }
-        self.sampler.write_initial_priority(slot, priority);
+        if S::HAS_PRIORITIES {
+            self.sampler.write_initial_priority(slot, priority);
+        }
         if self.committed.commit(pos, 1).is_some() {
             self.maybe_notify_consumer();
         }
@@ -558,6 +560,19 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         array_sizes: &[usize],
         metrics: Option<&DrainerMetrics>,
     ) {
+        self.insert_batch_with_priorities(samples, None, array_sizes, metrics)
+            .await;
+    }
+
+    /// Like [`Self::insert_batch`], attaching optional per-sample initial priorities.
+    pub async fn insert_batch_with_priorities(
+        &self,
+        samples: &[&[u8]],
+        priorities: Option<&[Option<f64>]>,
+        array_sizes: &[usize],
+        metrics: Option<&DrainerMetrics>,
+    ) {
+        debug_assert!(priorities.is_none_or(|p| p.len() == samples.len()));
         let ring_capacity = self.claimed.ring_capacity();
         let mut done = 0;
         while done < samples.len() {
@@ -586,7 +601,10 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                     }
                     offset += size;
                 }
-                self.sampler.write_initial_priority(slot, None);
+                if S::HAS_PRIORITIES {
+                    let p = priorities.and_then(|ps| ps[done + i]);
+                    self.sampler.write_initial_priority(slot, p);
+                }
             }
             if let Some(m) = metrics {
                 #[cfg(feature = "detailed-metrics")]

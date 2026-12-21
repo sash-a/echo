@@ -1,4 +1,5 @@
 import logging
+import math
 import socket
 import struct
 import threading
@@ -7,6 +8,8 @@ import numpy as np
 import optree
 
 _log = logging.getLogger(__name__)
+
+PROTOCOL_VERSION = 2
 
 
 class ConnectionClosedError(ConnectionError):
@@ -46,11 +49,18 @@ class TcpClient:
                     "is the peer an echo server?"
                 )
             version = self._recv_exact(1)[0]
-            if version != 1:
+            if version != PROTOCOL_VERSION:
                 raise ValueError(
                     f"Unsupported echo wire version {version} from {self._peer} "
-                    "(this client supports 1)"
+                    f"(this client supports {PROTOCOL_VERSION})"
                 )
+            has_priority = self._recv_exact(1)[0]
+            if has_priority not in (0, 1):
+                raise ValueError(
+                    f"Invalid has_priority byte {has_priority} from {self._peer} "
+                    "(expected 0 or 1)"
+                )
+            self._has_priority = bool(has_priority)
 
             num_arrays = struct.unpack("<I", self._recv_exact(4))[0]
             shapes = []
@@ -121,15 +131,35 @@ class TcpClient:
             with self._in_flight_zero:
                 self._in_flight_zero.notify_all()
 
-    def send(self, data: optree.PyTree[np.ndarray]) -> None:
+    def send(
+        self,
+        data: optree.PyTree[np.ndarray],
+        priority: float | None = None,
+    ) -> None:
         """Send a pytree sample to the server.
+
+        Args:
+            data: Pytree sample matching the server spec.
+            priority: Optional non-negative finite initial priority
+                (Prioritised servers only; None defaults to server max_priority).
 
         Raises:
             ConnectionClosedError: client closed or peer disconnected.
-            ValueError: payload-size mismatch.
+            ValueError: payload-size mismatch or invalid priority.
         """
         if self._closed.is_set():
             raise ConnectionClosedError(f"TcpClient for {self._peer} is closed")
+
+        if priority is not None:
+            if not self._has_priority:
+                raise ValueError("priority is only supported for Prioritised servers")
+            if isinstance(priority, (bool, np.bool_)):
+                raise ValueError("priority must not be a bool")
+            prio_val = float(priority)
+            if not math.isfinite(prio_val) or prio_val < 0.0:
+                raise ValueError("priority must be finite and >= 0")
+        else:
+            prio_val = math.nan
 
         leaves, _ = optree.tree_flatten(data)
         payload = b"".join(leaf.tobytes() for leaf in leaves)
@@ -139,13 +169,15 @@ class TcpClient:
                 f"Payload size {len(payload)} != expected {self._payload_size}"
             )
 
+        frame = payload + struct.pack("<d", prio_val) if self._has_priority else payload
+
         with self._in_flight_zero:
             self._in_flight_count += 1
 
         self._inflight_msgs.acquire()
 
         try:
-            self._sock.sendall(payload)
+            self._sock.sendall(frame)
         except OSError as e:
             self._closed.set()
             self._inflight_msgs.release()
