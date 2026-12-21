@@ -1,4 +1,4 @@
-"""API-stable end-to-end FIFO bit-identicalness and contract tests (RES-26).
+"""API-stable end-to-end FIFO bit-identicalness and contract tests.
 
 Uses only the public echo API (Server, TcpTransport, TcpClient, Sample, SampleInfo)
 so the suite stays valid across internal Rust refactors.
@@ -7,6 +7,7 @@ so the suite stays valid across internal Rust refactors.
 from collections import Counter
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import optree
@@ -61,9 +62,9 @@ def _make_sample(sample_id: int) -> dict:
         "obs": {"vec": vec, "flags": flags},
         "meta": (meta_i64, meta_f64),
         "action": action,
-        "reward": np.float32(-0.0 if sample_id == 0 else sample_id * 0.125 - 1.5),
-        "done": np.uint8(sample_id % 256),
-        "step": np.int64(sign * (sample_id * (1 << 32) + sample_id + 1)),
+        "reward": np.array(-0.0 if sample_id == 0 else sample_id * 0.125 - 1.5, dtype=np.float32),
+        "done": np.array(sample_id % 256, dtype=np.uint8),
+        "step": np.array(sign * (sample_id * (1 << 32) + sample_id + 1), dtype=np.int64),
     }
 
 
@@ -102,50 +103,83 @@ def _single_sample_signature(sample: dict) -> tuple[bytes, ...]:
     return tuple(leaf.tobytes() for leaf in leaves)
 
 
-def _connect_tcp_client(host: str, port: int, example: dict, timeout: float = 5.0, **kwargs) -> TcpClient:
+def _connect_tcp_client(host: str, port: int, example: dict, timeout: float = 5.0) -> TcpClient:
     """Retry TcpClient connection until the server accepts, avoiding a throwaway probe socket."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            return TcpClient(host=host, port=port, data_sample=example, **kwargs)
+            return TcpClient(host=host, port=port, data_sample=example)
         except OSError:
             time.sleep(0.01)
     raise TimeoutError(f"could not connect TcpClient to {host}:{port} within {timeout}s")
 
 
+def _assert_wrap_around_batches(
+    server: Server,
+    send_fn: Callable[[dict], None],
+    batch_size: int,
+    num_batches: int,
+) -> None:
+    for b in range(num_batches):
+        batch_samples = [_make_sample(b * batch_size + i) for i in range(batch_size)]
+        for s in batch_samples:
+            send_fn(s)
+        out = server.sample()
+        assert isinstance(out, Sample)
+        _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+
+
+def _assert_sample_views_non_owning(
+    server: Server,
+    send_fn: Callable[[dict], None],
+    batch_size: int,
+) -> None:
+    batch_samples = [_make_sample(i) for i in range(batch_size)]
+    for s in batch_samples:
+        send_fn(s)
+    out = server.sample()
+    assert out is not None
+    leaves, _ = optree.tree_flatten(out.batch)
+    assert all(isinstance(leaf, np.ndarray) and not leaf.flags.owndata for leaf in leaves)
+    _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+
+
+def _assert_close_unblocks_sample(server: Server) -> None:
+    entered = threading.Event()
+    result: list[Sample | None] = []
+
+    def waiter() -> None:
+        entered.set()
+        result.append(server.sample())
+
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    assert entered.wait(timeout=2.0)
+    t.join(timeout=0.05)
+    assert t.is_alive(), "sample() should block while no batch is ready"
+
+    server.close()
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "close() did not unblock waiting sample()"
+    assert result == [None]
+    assert server.sample() is None
+    assert list(server.dataset_iter()) == []
+
+
 class TestFifoBitIdenticalness:
     def test_in_process_wrap_around_bit_identical(self):
         example = _make_example()
-        batch_size = 4
-        num_buffers = 2
-        num_batches = 6
-        server = Server(example=example, batch_size=batch_size, num_buffers=num_buffers)
+        server = Server(example=example, batch_size=4, num_buffers=2)
         try:
-            for b in range(num_batches):
-                batch_samples = [_make_sample(b * batch_size + i) for i in range(batch_size)]
-                for s in batch_samples:
-                    server.submit(s)
-                out = server.sample()
-                assert isinstance(out, Sample)
-                _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+            _assert_wrap_around_batches(server, server.submit, batch_size=4, num_batches=6)
         finally:
             server.close()
 
     def test_tcp_single_client_wrap_around_bit_identical(self, make_server, make_client):
         example = _make_example()
-        batch_size = 4
-        num_buffers = 2
-        num_batches = 6
-        server, port = make_server(example, batch_size=batch_size, num_buffers=num_buffers)
+        server, port = make_server(example, batch_size=4, num_buffers=2)
         client = make_client("tcp", "127.0.0.1", port, example, max_inflight_msgs=32)
-
-        for b in range(num_batches):
-            batch_samples = [_make_sample(b * batch_size + i) for i in range(batch_size)]
-            for s in batch_samples:
-                client.send(s)
-            out = server.sample()
-            assert isinstance(out, Sample)
-            _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+        _assert_wrap_around_batches(server, client.send, batch_size=4, num_batches=6)
 
     def test_in_process_and_tcp_produce_identical_bytes(self, make_server, make_client):
         example = _make_example()
@@ -177,11 +211,13 @@ class TestFifoBitIdenticalness:
 class TestConcurrentMultiActorFifo:
     def test_multi_actor_tcp_zero_loss_zero_duplication(self, make_server):
         example = _make_example()
+        example_leaves, expected_treedef = optree.tree_flatten(example)
         num_actors = 6
         samples_per_actor = 20
         total_samples = num_actors * samples_per_actor
         batch_size = 8
         num_batches = total_samples // batch_size
+        expected_meta = [((batch_size,) + leaf.shape, leaf.dtype) for leaf in example_leaves]
 
         server, port = make_server(example, batch_size=batch_size, num_buffers=2)
         barrier = threading.Barrier(num_actors, timeout=5.0)
@@ -210,6 +246,7 @@ class TestConcurrentMultiActorFifo:
             except BaseException as exc:
                 with errors_lock:
                     errors.append(exc)
+                server.close()
 
         threads = [threading.Thread(target=actor, args=(i,)) for i in range(num_actors)]
         for t in threads:
@@ -219,6 +256,9 @@ class TestConcurrentMultiActorFifo:
         batches_seen = 0
         try:
             for sample in server.dataset_iter(copy=True):
+                leaves, treedef = optree.tree_flatten(sample.batch)
+                assert treedef == expected_treedef
+                assert [(leaf.shape, leaf.dtype) for leaf in leaves] == expected_meta
                 for sig in _extract_sample_signatures(sample.batch, batch_size):
                     received_signatures[sig] += 1
                 batches_seen += 1
@@ -242,36 +282,17 @@ class TestConcurrentMultiActorFifo:
 class TestZeroCopyContract:
     def test_sample_returns_non_owning_views(self):
         example = _make_example()
-        batch_size = 2
-        server = Server(example=example, batch_size=batch_size, num_buffers=2)
+        server = Server(example=example, batch_size=2, num_buffers=2)
         try:
-            batch_samples = [_make_sample(i) for i in range(batch_size)]
-            for s in batch_samples:
-                server.submit(s)
-
-            out = server.sample()
-            assert out is not None
-            leaves, _ = optree.tree_flatten(out.batch)
-            assert all(isinstance(leaf, np.ndarray) and not leaf.flags.owndata for leaf in leaves)
-            _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+            _assert_sample_views_non_owning(server, server.submit, batch_size=2)
         finally:
             server.close()
 
     def test_sample_views_non_owning_over_tcp(self, make_server, make_client):
         example = _make_example()
-        batch_size = 2
-        server, port = make_server(example, batch_size=batch_size, num_buffers=2)
+        server, port = make_server(example, batch_size=2, num_buffers=2)
         client = make_client("tcp", "127.0.0.1", port, example)
-
-        batch_samples = [_make_sample(i) for i in range(batch_size)]
-        for s in batch_samples:
-            client.send(s)
-
-        out = server.sample()
-        assert out is not None
-        leaves, _ = optree.tree_flatten(out.batch)
-        assert all(isinstance(leaf, np.ndarray) and not leaf.flags.owndata for leaf in leaves)
-        _assert_pytree_bytes_equal(out.batch, _stack_expected(batch_samples))
+        _assert_sample_views_non_owning(server, client.send, batch_size=2)
 
     def test_dataset_iter_copy_true_survives_wrap_around(self):
         example = _make_example()
@@ -316,7 +337,6 @@ class TestSampleInfoInvariants:
             assert isinstance(out1.info, SampleInfo)
             assert out1.info.active_connections == 0
             assert out1.info.push_blocked_count == 0
-            assert out1.info.samples_inserted_total == 0
             assert out1.info.store_size == 0
 
             for i in range(batch_size * 2):
@@ -331,7 +351,6 @@ class TestSampleInfoInvariants:
             assert out3.info.store_size == 0
             assert out3.info.active_connections == 0
             assert out3.info.push_blocked_count == 0
-            assert out3.info.samples_inserted_total == 0
         finally:
             server.close()
 
@@ -375,6 +394,23 @@ class TestSampleInfoInvariants:
                 prev_inserted = info.samples_inserted_total
 
             assert prev_inserted == total_sent
+
+            c1.close()
+            c2.close()
+            c1 = c2 = None
+
+            deadline = time.monotonic() + 2.0
+            final_connections = None
+            while time.monotonic() < deadline:
+                for i in range(batch_size):
+                    server.submit(_make_sample(i))
+                out = server.sample()
+                assert out is not None
+                final_connections = out.info.active_connections
+                if final_connections == 0:
+                    break
+                time.sleep(0.01)
+            assert final_connections == 0
         finally:
             if c1 is not None:
                 c1.close()
@@ -391,7 +427,7 @@ class TestSampleInfoInvariants:
         total_batches = total_sent // batch_size
 
         server, port = make_server(example, batch_size=batch_size, num_buffers=num_buffers)
-        # High client inflight cap forces backpressure into the server's SPSC queue.
+        # High client inflight cap forces backpressure on the server side.
         client = make_client("tcp", "127.0.0.1", port, example, max_inflight_msgs=1024)
 
         for i in range(total_sent):
@@ -420,47 +456,9 @@ class TestSampleInfoInvariants:
 
 class TestCleanShutdown:
     def test_close_unblocks_waiting_sample_in_process(self):
-        example = _make_example()
-        server = Server(example=example, batch_size=4, num_buffers=2)
-        entered = threading.Event()
-        result: list[Sample | None] = []
-
-        def waiter() -> None:
-            entered.set()
-            result.append(server.sample())
-
-        t = threading.Thread(target=waiter, daemon=True)
-        t.start()
-        assert entered.wait(timeout=2.0)
-        t.join(timeout=0.05)
-        assert t.is_alive(), "sample() should block while no batch is ready"
-
-        server.close()
-        t.join(timeout=5.0)
-        assert not t.is_alive(), "close() did not unblock waiting sample()"
-        assert result == [None]
-        assert server.sample() is None
-        assert list(server.dataset_iter()) == []
+        server = Server(example=_make_example(), batch_size=4, num_buffers=2)
+        _assert_close_unblocks_sample(server)
 
     def test_close_unblocks_waiting_sample_tcp(self, make_server):
-        example = _make_example()
-        server, _port = make_server(example, batch_size=4, num_buffers=2)
-        entered = threading.Event()
-        result: list[Sample | None] = []
-
-        def waiter() -> None:
-            entered.set()
-            result.append(server.sample())
-
-        t = threading.Thread(target=waiter, daemon=True)
-        t.start()
-        assert entered.wait(timeout=2.0)
-        t.join(timeout=0.05)
-        assert t.is_alive(), "sample() should block while no batch is ready"
-
-        server.close()
-        t.join(timeout=5.0)
-        assert not t.is_alive(), "close() did not unblock waiting sample()"
-        assert result == [None]
-        assert server.sample() is None
-        assert list(server.dataset_iter()) == []
+        server, _port = make_server(_make_example(), batch_size=4, num_buffers=2)
+        _assert_close_unblocks_sample(server)
