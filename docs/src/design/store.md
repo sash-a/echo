@@ -81,8 +81,8 @@ and optional `initial_priorities` written under claim.
 ## The claim-write-commit dance
 
 `Store::insert(samples, priorities, metrics)` is the single insert path (used by
-both the async drainer pool and in-process `submit()` via a small `block_on`
-helper in `src/py_bindings/mod.rs`):
+both the async drainer pool and in-process `submit()` via a thread-local Tokio
+`current_thread` runtime in `src/py_bindings/mod.rs`):
 
 1. **Claim.** Call `claimed.try_claim(samples.len() - done, rate_limiter, metrics)`.
 2. **Write.** Copy each array slice into `ring.slot_mut(slot, j)`. When

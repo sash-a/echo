@@ -32,10 +32,10 @@ When you omit `transport=`, the `Server` does **not** spin up:
 - The per-connection SPSC queues.
 
 Instead, `submit()` flattens the pytree, concatenates leaves to bytes, releases
-the GIL, and calls `Store::insert` (via a small parking `block_on` helper in
-`src/py_bindings/mod.rs`), parking on `space_available` while the ring or rate
-limiter blocks. With `Prioritised`, pass `priority=...` to `submit()` and
-update priorities with `server.update_priorities(keys, priorities)`.
+the GIL, and calls `Store::insert` on a thread-local Tokio `current_thread`
+runtime, parking on `space_available` while the ring or rate limiter blocks.
+With `Prioritised`, pass `priority=...` to `submit()` and update priorities with
+`server.update_priorities(keys, priorities)`.
 
 ## When to use it
 

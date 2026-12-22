@@ -5,11 +5,8 @@ pub use config::{
     PyTcpTransport, PyUniform,
 };
 
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
 
 use numpy::npyffi::{
     flags::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS},
@@ -30,6 +27,12 @@ use crate::store::{ConsumerView, Store};
 use crate::transport::{self, TcpTransport};
 
 use config::{build_rate_limiter, resolve_headroom};
+
+thread_local! {
+    static SUBMIT_RT: tokio::runtime::Runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build submit runtime");
+}
 
 /// Type-erasure seam because PyO3 `#[pyclass]` cannot be generic over `<S, L>`.
 trait StoreOps: Send + Sync {
@@ -61,12 +64,14 @@ impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
 
     fn submit(&self, sample: &[u8], priority: Option<f64>) {
         let prios = S::HAS_PRIORITIES.then_some([priority]);
-        block_on(Store::insert(
-            self,
-            &[sample],
-            prios.as_ref().map(|p| p.as_slice()),
-            None,
-        ));
+        SUBMIT_RT.with(|rt| {
+            rt.block_on(Store::insert(
+                self,
+                &[sample],
+                prios.as_ref().map(|p| p.as_slice()),
+                None,
+            ));
+        });
     }
 
     fn update_priorities(&self, keys: Vec<u64>, priorities: Vec<f64>) -> Result<(), &'static str> {
@@ -491,35 +496,6 @@ impl PyServer {
         }
         self.store.shutdown();
     }
-}
-
-struct ThreadWaker(std::thread::Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-thread_local! {
-    static THREAD_WAKER: Waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    THREAD_WAKER.with(|waker| {
-        let mut cx = Context::from_waker(waker);
-        loop {
-            match fut.as_mut().poll(&mut cx) {
-                Poll::Ready(out) => return out,
-                Poll::Pending => std::thread::park(),
-            }
-        }
-    })
 }
 
 /// CUDA vendor package directories, for rung 2 of the resolution ladder. This
