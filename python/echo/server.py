@@ -156,6 +156,8 @@ class Server:
     def submit(self, data: Any, priority: float | None = None) -> None:
         """Submit a single sample directly to the store (in-process / tests)."""
         if priority is not None:
+            if not self._has_priorities:
+                raise ValueError("priority is only supported for Prioritised sampler")
             if not isinstance(priority, (float, np.floating)):
                 raise ValueError("priority must be a float")
             priority = float(priority)

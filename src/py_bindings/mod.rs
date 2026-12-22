@@ -192,7 +192,7 @@ impl PyServer {
             Some(metrics.clone()),
         );
 
-        // The guarantee: if this constructor returns, every ring buffer is
+        // The guarantee: if this constructor returns, every DMA source buffer is
         // registered. Anything short of that raises, so a workload can never be
         // measured against a pinning path that silently did nothing.
         if pin_host_memory {

@@ -23,7 +23,7 @@ itself is pytree-agnostic.
 
 ## Features
 
-- Lockfree ring buffer, pre-allocated (no copies after ingress)
+- Lockfree ring buffer, pre-allocated (`Fifo` zero-copy; `Uniform`/`Prioritised` use ping-pong staging buffers)
 - TCP transport on the wire (custom transports — gRPC, RDMA, … — can
   be plugged into the same Rust `Transport` trait)
 - Pytree-shaped samples (nested dicts/tuples of numpy arrays) via `optree`

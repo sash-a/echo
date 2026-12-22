@@ -181,6 +181,7 @@ impl Prioritised {
         let ingest_start = st.prev_h.max(safe_start);
         for pos in ingest_start..h {
             let slot = pos % ring_cap;
+            // SAFETY: chunk commit's SeqCst published this slot before `committed_head` reached `h`.
             let raw = unsafe { *self.initial_priorities[slot].get() };
             let p = if raw.is_nan() {
                 st.max_priority
@@ -227,6 +228,7 @@ impl Sampler for Prioritised {
     fn write_initial_priority(&self, slot: usize, priority: Option<f64>) {
         debug_assert!(slot < self.ring_capacity);
         let val = priority.unwrap_or(f64::NAN);
+        // SAFETY: caller exclusively owns this uncommitted slot under claim.
         unsafe { *self.initial_priorities[slot].get() = val };
     }
 
@@ -268,6 +270,7 @@ impl Sampler for Prioritised {
         let live = h.saturating_sub(safe_start);
         debug_assert!(live >= self.batch_size);
 
+        // SAFETY: only the single consumer thread calls `sample`.
         let st = unsafe { &mut *self.state.get() };
         self.sync_tree(st, safe_start, h);
 

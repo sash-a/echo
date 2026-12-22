@@ -119,7 +119,7 @@ impl Store {
         }
     }
 
-    /// Page-lock the ring buffers; see [`RingBuffer::pin_host_memory`].
+    /// Page-lock the sampler's DMA source buffers.
     ///
     /// `&mut self` puts this before the store is shared, so a caller that fails
     /// to finish building unregisters by dropping it.
@@ -189,7 +189,7 @@ impl Store {
         // notify_waiters firing before `.await` advances the generation and wakes it.
         let notified = self.space_available.notified();
         let _guard = WaiterGuard::enter(&self.producer_waiters);
-        if self.is_shutdown() {
+        if self.shutdown.load(Ordering::SeqCst) {
             return false;
         }
         if self.claimed.has_space(self.rate_limiter.as_ref()) {

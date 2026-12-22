@@ -226,7 +226,7 @@ async fn test_sample_to_insert_ratio_shutdown_unblocks_producer_and_consumer() {
 }
 
 #[test]
-fn test_default_headroom_for_ratio() {
+fn test_default_headroom() {
     // Low spi: ceil(4 / 0.25) = 16, already a multiple of chunk_size 4.
     assert_eq!(default_headroom(4, 4, Some(0.25)), Some(16));
     // Non-divisible chunk_size: ceil(4 / 0.25) = 16 -> rounds up to 18.

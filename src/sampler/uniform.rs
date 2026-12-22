@@ -88,6 +88,7 @@ impl Sampler for Uniform {
         let live = h.saturating_sub(safe_start);
         debug_assert!(live >= self.batch_size);
 
+        // SAFETY: only the single consumer thread calls `sample`.
         let rng = unsafe { &mut *self.rng.get() };
         let mut offsets: Vec<usize> = rand::seq::index::sample(rng, live, self.batch_size).into_vec();
         if self.sort_indices {

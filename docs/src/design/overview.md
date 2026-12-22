@@ -37,7 +37,7 @@ client.send(pytree)
                       drainer task
                         │ pop, batch, Claimed::try_claim (CAS)
                         │ memcpy into ring
-                        │ commit_batch (fetch_add)
+                        │ commit (fetch_add)
                         ▼
                       ring buffer (pre-allocated)
                         │ [last committer notifies consumer]
@@ -60,7 +60,7 @@ client.send(pytree)
 | `staging.rs` | Ping-pong staging buffers for `Uniform` and `Prioritised`. |
 | `sum_tree.rs` | Consumer-owned `f64` sum tree for `Prioritised`. |
 | `rate_limiter.rs` | Atomic `RateLimiter` for `MinSize` and `SampleToInsertRatio`. |
-| [`host_pinning/`](host-pinning.md) | Optional CUDA page-locking of the ring buffers. Off by default; resolves the runtime by `dlopen`, so no build-time CUDA dependency. |
+| [`host_pinning/`](host-pinning.md) | Optional CUDA page-locking of the sampler's DMA source buffers. Off by default; resolves the runtime by `dlopen`, so no build-time CUDA dependency. |
 | `metrics.rs` | Per-drainer counters + optional hdrhistograms. See [Reading metrics](../guides/metrics.md). |
 | `py_bindings/` | PyO3 layer (`mod.rs` and `config.rs`). Constructs the `Store`, picks the transport, releases the GIL during `sample()` and `submit()`. |
 | `array_spec.rs` | Tiny value type: shape + dtype size per leaf. |
