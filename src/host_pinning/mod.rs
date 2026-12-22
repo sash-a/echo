@@ -1,4 +1,4 @@
-//! Optional CUDA host-memory pinning (page-locking) of sampler DMA source buffers.
+//! Optional CUDA host-memory pinning (page-locking) of the ring buffers.
 //!
 //! Copying out of pageable memory is not a DMA transfer: the driver stages it
 //! through a small internal pinned buffer in CPU-executed chunks, holding the

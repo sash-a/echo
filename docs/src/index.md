@@ -23,23 +23,21 @@ itself is pytree-agnostic.
 
 ## Features
 
-- Lockfree ring buffer, pre-allocated (`Fifo` zero-copy; `Uniform` / `Prioritised`
-  gather into two ping-pong staging buffers)
-- TCP v2 transport on the wire with optional priority framing (custom transports
-  — gRPC, RDMA, … — can be plugged into the same Rust `Transport` trait)
+- Lockfree ring buffer, pre-allocated (no copies after ingress)
+- TCP transport on the wire (custom transports — gRPC, RDMA, … — can
+  be plugged into the same Rust `Transport` trait)
 - Pytree-shaped samples (nested dicts/tuples of numpy arrays) via `optree`
 - Zero-copy batches: `sample()` returns numpy views into Rust-owned memory
 - GIL released while waiting for batches
-- `Fifo`, `Uniform`, and `Prioritised` samplers with `MinSize` and
+- FIFO, uniform, and prioritised replay sampling with `MinSize` and
   `SampleToInsertRatio` rate limiters
-- Detailed metrics and replay metadata exposed per batch
+- Detailed metrics exposed per batch
 
 ## Where to start
 
 - **[Getting started](getting-started.md)**: install, then a runnable example.
 - **[Replay buffers & rate limiters](guides/replay-buffers.md)**: `Fifo`,
-  `Uniform`, `Prioritised`, `MinSize`, `SampleToInsertRatio`, and `dm-reverb`
-  differences.
+  `Uniform`, `Prioritised`, and rate limiters.
 - **[Zero-copy batches](guides/zero-copy.md)**: ownership and lifetime
   rules for the numpy views returned by `sample()`.
 - **[Python API](api/server.md)**: reference for every public class.

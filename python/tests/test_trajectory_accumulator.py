@@ -280,7 +280,7 @@ class TestTrajectoryAccumulatorBuild:
 @pytest.fixture
 def multi_server():
     port = free_port()
-    s = Server(_EXAMPLE_MULTI, batch_size=1, transport=TcpTransport(port=port), num_buffers=3)
+    s = Server(_EXAMPLE_MULTI, batch_size=1, transport=TcpTransport(port=port), capacity=3)
     s.start()
     wait_for_listen(port)
     yield s, port
@@ -290,7 +290,7 @@ def multi_server():
 class TestClientSendFromTrajectoryAccumulator:
     def test_send_pytree_from_build(self):
         port = free_port()
-        server = Server(_EXAMPLE_SMALL, batch_size=1, transport=TcpTransport(port=port), num_buffers=3)
+        server = Server(_EXAMPLE_SMALL, batch_size=1, transport=TcpTransport(port=port), capacity=3)
         server.start()
         wait_for_listen(port)
 

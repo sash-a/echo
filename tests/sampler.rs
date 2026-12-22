@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use echo::rate_limiter::{RateLimiter, Unconstrained};
+use echo::insert::{Claimed, Committed};
+use echo::rate_limiter::RateLimiter;
 use echo::ring_buf::RingBuffer;
-use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Sampler, Uniform};
+use echo::sampler::{default_headroom, Fifo, Prioritised, Sampler, Uniform};
 use echo::staging::PingPongStaging;
-use echo::store::{Claimed, Committed};
 use echo::sum_tree::SumTree;
 
 // === Claimed ===
@@ -14,24 +14,24 @@ use echo::sum_tree::SumTree;
 #[test]
 fn test_claimed_caps_at_chunk_write_limit_and_allowance() {
     let claimed = Claimed::new(6, 4, 8);
-    assert_eq!(claimed.chunk_size(), 4);
     assert_eq!(claimed.ring_capacity(), 8);
     assert_eq!(claimed.claimed(), 0);
     assert_eq!(claimed.write_limit(), 6);
 
     // Capped at chunk boundary (4).
-    assert_eq!(claimed.try_claim(10, usize::MAX, None), Some((0, 4)));
-    // Capped at allowance (1).
-    assert_eq!(claimed.try_claim(10, 1, None), Some((4, 1)));
+    assert_eq!(claimed.try_claim(10, None, None), Some((0, 4)));
+    // Capped at rate limiter allowance (1).
+    let rl_one = RateLimiter::sample_to_insert_ratio(1.0, 1, 4.0); // max_diff = 5 => max_inserts = 5
+    assert_eq!(claimed.try_claim(10, Some(&rl_one), None), Some((4, 1)));
     // Capped at write_limit - claimed (1).
-    assert_eq!(claimed.try_claim(10, usize::MAX, None), Some((5, 1)));
+    assert_eq!(claimed.try_claim(10, None, None), Some((5, 1)));
     // Blocked once claimed == write_limit.
-    assert_eq!(claimed.try_claim(1, usize::MAX, None), None);
+    assert_eq!(claimed.try_claim(1, None, None), None);
     // Blocked when allowance == 0 even if space exists.
     assert!(claimed.advance_write_limit(8));
     assert!(!claimed.advance_write_limit(6));
-    assert_eq!(claimed.try_claim(1, 0, None), None);
-    assert_eq!(claimed.try_claim(5, usize::MAX, None), Some((6, 2)));
+    assert_eq!(claimed.try_claim(1, Some(&rl_one), None), None);
+    assert_eq!(claimed.try_claim(5, None, None), Some((6, 2)));
 }
 
 #[test]
@@ -105,13 +105,13 @@ fn test_fifo_ready_sample_release_and_wrap() {
 
     assert_eq!(fifo.chunk_size(), 3);
     assert_eq!(fifo.headroom(), 0);
-    assert!(!Fifo::HAS_PRIORITIES);
-    assert!(!fifo.is_ready(&claimed, &committed));
+    assert!(!fifo.has_priorities());
+    assert!(fifo.live_size(&claimed, &committed) < 3);
     assert_eq!(fifo.live_size(&claimed, &committed), 0);
     assert!(!fifo.release_previous(&claimed));
 
     committed.commit(0, 3);
-    assert!(fifo.is_ready(&claimed, &committed));
+    assert!(fifo.live_size(&claimed, &committed) >= 3);
     assert_eq!(fifo.live_size(&claimed, &committed), 3);
 
     let (v0, wake0) = fifo.sample(&ring, &claimed, &committed);
@@ -136,15 +136,6 @@ fn test_fifo_ready_sample_release_and_wrap() {
     committed.commit(6, 3);
     let (v2, _) = fifo.sample(&ring, &claimed, &committed);
     assert_eq!(v2.arrays[0], ring.range_ptr(0, 0, 3));
-}
-
-#[test]
-fn test_unconstrained_is_zst_and_permissive() {
-    assert_eq!(std::mem::size_of::<Unconstrained>(), 0);
-    let rl = Unconstrained;
-    assert_eq!(rl.insert_allowance(0), usize::MAX);
-    assert!(rl.can_sample(0, 0));
-    assert!(!rl.on_sample(4));
 }
 
 // === PingPongStaging ===
@@ -197,11 +188,11 @@ fn test_uniform_without_replacement_determinism_and_sort_indices() {
     let capacity = 16;
     let batch_size = 8;
     let chunk_size = 4;
-    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let ring_cap = capacity + headroom;
     assert_eq!(headroom, 8);
-    assert_eq!(default_uniform_headroom(3, 4), 6);
-    assert_eq!(default_uniform_headroom(64, 32), 64);
+    assert_eq!(default_headroom(3, 4, None), Some(6));
+    assert_eq!(default_headroom(64, 32, None), Some(64));
 
     let ring = RingBuffer::new(vec![4], ring_cap);
     for pos in 0..capacity {
@@ -258,7 +249,7 @@ fn test_uniform_safe_start_headroom_and_write_limit_wrap() {
     let capacity = 8;
     let batch_size = 2;
     let chunk_size = 2;
-    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let ring_cap = capacity + headroom;
     assert_eq!(headroom, 2);
     assert_eq!(ring_cap, 10);
@@ -268,7 +259,7 @@ fn test_uniform_safe_start_headroom_and_write_limit_wrap() {
     let committed = Committed::new(chunk_size, ring_cap);
     let uniform = Uniform::new(vec![4], batch_size, capacity, chunk_size, headroom, true, Some(7));
 
-    assert!(!uniform.is_ready(&claimed, &committed));
+    assert!(uniform.live_size(&claimed, &committed) < batch_size);
     assert_eq!(uniform.live_size(&claimed, &committed), 0);
 
     // Fill logical capacity [0..8).
@@ -279,7 +270,7 @@ fn test_uniform_safe_start_headroom_and_write_limit_wrap() {
     for chunk in 0..4 {
         committed.commit(chunk * 2, 2);
     }
-    assert!(uniform.is_ready(&claimed, &committed));
+    assert!(uniform.live_size(&claimed, &committed) >= batch_size);
     assert_eq!(uniform.live_size(&claimed, &committed), 8);
 
     // First sample advances write_limit from 8 to max(8 + 2, 8) = 10.
@@ -370,7 +361,7 @@ fn test_prioritised_proportions_metadata_determinism_and_sort_indices() {
     let capacity = 8;
     let batch_size = 4;
     let chunk_size = 2;
-    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let ring_cap = capacity + headroom;
     let ring = RingBuffer::new(vec![4], ring_cap);
     let claimed = Claimed::new(capacity, chunk_size, ring_cap);
@@ -379,7 +370,7 @@ fn test_prioritised_proportions_metadata_determinism_and_sort_indices() {
     let alpha = 0.7;
     let prios: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 1.0, 1.0, 1.0, 1.0];
     let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, false, Some(42));
-    assert!(Prioritised::HAS_PRIORITIES);
+    assert!(p.has_priorities());
     assert!(Fifo::new(batch_size)
         .update_priorities(vec![0], vec![1.0])
         .is_err());

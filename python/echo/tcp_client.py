@@ -138,11 +138,6 @@ class TcpClient:
     ) -> None:
         """Send a pytree sample to the server.
 
-        Args:
-            data: Pytree sample matching the server spec.
-            priority: Optional non-negative finite initial priority
-                (Prioritised servers only; None defaults to server max_priority).
-
         Raises:
             ConnectionClosedError: client closed or peer disconnected.
             ValueError: payload-size mismatch or invalid priority.
@@ -153,8 +148,8 @@ class TcpClient:
         if priority is not None:
             if not self._has_priority:
                 raise ValueError("priority is only supported for Prioritised servers")
-            if isinstance(priority, (bool, np.bool_)):
-                raise ValueError("priority must not be a bool")
+            if not isinstance(priority, (float, np.floating)):
+                raise ValueError("priority must be a float")
             prio_val = float(priority)
             if not math.isfinite(prio_val) or prio_val < 0.0:
                 raise ValueError("priority must be finite and >= 0")

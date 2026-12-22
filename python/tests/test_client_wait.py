@@ -11,7 +11,7 @@ _SAMPLE = {"x": np.zeros((4,), dtype=np.float32)}
 @pytest.fixture
 def server():
     port = free_port()
-    s = Server(_SAMPLE, batch_size=10_000, transport=TcpTransport(port=port), num_buffers=3)
+    s = Server(_SAMPLE, batch_size=10_000, transport=TcpTransport(port=port), capacity=30_000)
     s.start()
     wait_for_listen(port)
     yield s, port

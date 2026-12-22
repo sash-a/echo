@@ -20,11 +20,11 @@ use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criteri
 use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, TransportHandle, TransportQueueItem};
+use echo::insert::{Claimed, Committed};
 use echo::metrics::Metrics;
-use echo::rate_limiter::Unconstrained;
 use echo::ring_buf::RingBuffer;
 use echo::sampler::{Fifo, Sampler};
-use echo::store::{Claimed, Committed, Store};
+use echo::store::Store;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
@@ -126,13 +126,13 @@ fn make_store(
     batch_size: usize,
     num_buffers: usize,
     metrics: &Arc<Metrics>,
-) -> Arc<Store<Fifo, Unconstrained>> {
+) -> Arc<Store> {
     Arc::new(Store::new(
         specs,
         batch_size,
         batch_size * num_buffers,
-        Fifo::new(batch_size),
-        Unconstrained,
+        Box::new(Fifo::new(batch_size)),
+        None,
         Some(metrics.clone()),
     ))
 }
@@ -260,8 +260,6 @@ fn bench_reservation(c: &mut Criterion) {
 
 /// `Fifo` alone: commit one batch `chunk` positions at a time, then sample
 /// and release it. The baseline any other `Sampler` gets compared against.
-/// `Fifo::sample` also allocates `ConsumerView::arrays` and `release_previous`
-/// updates `write_limit`.
 fn bench_fifo_sampler(c: &mut Criterion) {
     let mut group = c.benchmark_group("fifo_sampler");
 
@@ -363,7 +361,7 @@ fn bench_drain_round(c: &mut Criterion) {
                         for _ in 0..QUEUE_DEPTH {
                             // Recycle through the pool, as `SampleSender::acquire` does.
                             let buf = pool.pop().unwrap_or_else(|| make_payload(payload, 0));
-                            let _ = t.queue.push(TransportQueueItem::new(buf, pool.clone()));
+                            let _ = t.queue.push(TransportQueueItem::new(buf, None, pool.clone()));
                         }
                     }
 

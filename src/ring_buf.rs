@@ -28,7 +28,7 @@ pub struct RingBuffer {
 }
 
 impl RingBuffer {
-    /// Create a new ring buffer with `capacity` slots.
+    /// Create a new ring buffer.
     /// Panics if `capacity == 0` or `slot_bytes` is empty.
     pub fn new(slot_bytes: Vec<usize>, capacity: usize) -> Self {
         assert!(capacity > 0, "capacity must be > 0");

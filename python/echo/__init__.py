@@ -17,18 +17,18 @@ from echo.trajectory_accumulator import TrajectoryAccumulator
 __version__ = version("id-echo")
 
 __all__ = [
-    "ConnectionClosedError",
-    "Fifo",
-    "HistSnapshot",
-    "MinSize",
-    "Prioritised",
+    "Server",
     "Sample",
     "SampleInfo",
-    "SampleToInsertRatio",
-    "Server",
-    "TcpClient",
+    "HistSnapshot",
     "TcpTransport",
+    "TcpClient",
+    "ConnectionClosedError",
     "TrajectoryAccumulator",
+    "Fifo",
     "Uniform",
+    "Prioritised",
+    "MinSize",
+    "SampleToInsertRatio",
     "__version__",
 ]

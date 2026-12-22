@@ -5,7 +5,6 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, DrainerPool, TransportHandle, TransportQueueItem};
 use echo::metrics::Metrics;
-use echo::rate_limiter::Unconstrained;
 use echo::sampler::Fifo;
 use echo::store::Store;
 use tokio::sync::Notify;
@@ -20,7 +19,7 @@ fn make_transport(capacity: usize) -> (TransportHandle, Arc<ArrayQueue<Vec<u8>>>
     (handle, free_pool)
 }
 
-fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
+fn make_store() -> Arc<Store> {
     let specs = vec![ArraySpec::new(vec![2], 1)];
     let batch_size = 4;
     let num_batches = 4;
@@ -29,8 +28,8 @@ fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
         specs,
         batch_size,
         capacity,
-        Fifo::new(batch_size),
-        Unconstrained,
+        Box::new(Fifo::new(batch_size)),
+        None,
         None,
     ))
 }
@@ -89,13 +88,13 @@ async fn test_drain_round_publishes_pre_drain_sum_and_max() {
     // t1 has 3 items, t2 has 5 → sum=8, max=5.
     for _ in 0..3 {
         t1.queue
-            .push(TransportQueueItem::new(vec![0u8; 2], p1.clone()))
+            .push(TransportQueueItem::new(vec![0u8; 2], None, p1.clone()))
             .ok()
             .unwrap();
     }
     for _ in 0..5 {
         t2.queue
-            .push(TransportQueueItem::new(vec![0u8; 2], p2.clone()))
+            .push(TransportQueueItem::new(vec![0u8; 2], None, p2.clone()))
             .ok()
             .unwrap();
     }
@@ -135,7 +134,7 @@ async fn test_drain_round_records_samples_inserted() {
     for _ in 0..4 {
         transport
             .queue
-            .push(TransportQueueItem::new(vec![0u8; 2], pool.clone()))
+            .push(TransportQueueItem::new(vec![0u8; 2], None, pool.clone()))
             .ok()
             .unwrap();
     }
@@ -157,7 +156,7 @@ async fn test_drain_round_records_detailed_counters() {
     for _ in 0..4 {
         transport
             .queue
-            .push(TransportQueueItem::new(vec![0u8; 2], pool.clone()))
+            .push(TransportQueueItem::new(vec![0u8; 2], None, pool.clone()))
             .ok()
             .unwrap();
     }
@@ -182,8 +181,8 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
         specs,
         batch_size,
         capacity,
-        Fifo::new(batch_size),
-        Unconstrained,
+        Box::new(Fifo::new(batch_size)),
+        None,
         Some(metrics.clone()),
     ));
 
@@ -191,7 +190,7 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
     for _ in 0..batch_size {
         transport
             .queue
-            .push(TransportQueueItem::new(vec![0u8; 2], pool.clone()))
+            .push(TransportQueueItem::new(vec![0u8; 2], None, pool.clone()))
             .ok()
             .unwrap();
     }
@@ -217,12 +216,12 @@ async fn test_drain_round_notifies_space_available() {
     let (transport, pool) = make_transport(2);
     transport
         .queue
-        .push(TransportQueueItem::new(vec![0u8; 2], pool.clone()))
+        .push(TransportQueueItem::new(vec![0u8; 2], None, pool.clone()))
         .ok()
         .unwrap();
     transport
         .queue
-        .push(TransportQueueItem::new(vec![0u8; 2], pool.clone()))
+        .push(TransportQueueItem::new(vec![0u8; 2], None, pool.clone()))
         .ok()
         .unwrap();
     assert_eq!(transport.queue.len(), 2, "queue is full");

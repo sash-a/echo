@@ -16,7 +16,6 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{DrainerPool, TransportQueueItem};
 use echo::metrics::Metrics;
-use echo::rate_limiter::Unconstrained;
 use echo::sampler::Fifo;
 use echo::store::{ConsumerView, Store};
 
@@ -24,15 +23,15 @@ fn make_store(
     batch_size: usize,
     num_batches: usize,
     elem_bytes: usize,
-) -> Arc<Store<Fifo, Unconstrained>> {
+) -> Arc<Store> {
     let specs = vec![ArraySpec::new(vec![elem_bytes], 1)];
     let capacity = batch_size * num_batches;
     Arc::new(Store::new(
         specs,
         batch_size,
         capacity,
-        Fifo::new(batch_size),
-        Unconstrained,
+        Box::new(Fifo::new(batch_size)),
+        None,
         None,
     ))
 }
@@ -43,7 +42,7 @@ fn read_view(view: &ConsumerView) -> Vec<u8> {
 }
 
 async fn wait_for_batch(
-    store: &Store<Fifo, Unconstrained>,
+    store: &Store,
     deadline: Duration,
 ) -> Option<ConsumerView> {
     let start = Instant::now();
@@ -74,7 +73,7 @@ fn test_item_drop_recycles_buffer_into_pool() {
     // Length is preserved so a subsequent `read_exact` overwrites the buffer
     // in place — this is the optimization the Drop comment documents.
     let pool: Arc<ArrayQueue<Vec<u8>>> = Arc::new(ArrayQueue::new(4));
-    let item = TransportQueueItem::new(vec![0xAA, 0xBB, 0xCC, 0xDD], pool.clone());
+    let item = TransportQueueItem::new(vec![0xAA, 0xBB, 0xCC, 0xDD], None, pool.clone());
     drop(item);
 
     assert_eq!(pool.len(), 1);
@@ -93,7 +92,7 @@ fn test_item_drop_with_full_pool_does_not_panic() {
     // `expect`, so a full pool doesn't crash the producer/drainer.
     let pool: Arc<ArrayQueue<Vec<u8>>> = Arc::new(ArrayQueue::new(1));
     pool.push(vec![0u8; 8]).ok().unwrap();
-    let item = TransportQueueItem::new(vec![1u8; 8], pool.clone());
+    let item = TransportQueueItem::new(vec![1u8; 8], None, pool.clone());
     drop(item); // would panic if Drop unwrapped the push
     assert_eq!(pool.len(), 1, "full pool still holds exactly one buffer");
 }
@@ -134,7 +133,7 @@ async fn test_push_lands_samples_in_store() {
         let mut buf = sender.acquire(elem_bytes);
         buf[0] = i;
         buf[1] = 0xEE;
-        sender.push(buf).await;
+        sender.push(buf, None).await;
     }
 
     let view = wait_for_batch(&store, Duration::from_secs(2))
@@ -165,7 +164,7 @@ async fn test_multi_drainer_pool_distributes_load() {
             let mut buf = sender.acquire(elem_bytes);
             buf[0] = i as u8;
             buf[1] = j;
-            sender.push(buf).await;
+            sender.push(buf, None).await;
         }
     }
 
@@ -211,7 +210,7 @@ async fn test_push_blocks_and_records_metric_when_saturated() {
         let mut buf = sender.acquire(elem_bytes);
         buf[0] = i;
         buf[1] = 0;
-        if tokio::time::timeout(Duration::from_millis(200), sender.push(buf))
+        if tokio::time::timeout(Duration::from_millis(200), sender.push(buf, None))
             .await
             .is_err()
         {
@@ -253,7 +252,7 @@ async fn test_shutdown_stops_drainers() {
         let mut buf = sender.acquire(elem_bytes);
         buf[0] = i;
         buf[1] = 0;
-        sender.push(buf).await;
+        sender.push(buf, None).await;
     }
     let _view = wait_for_batch(&store, Duration::from_secs(2))
         .await
@@ -272,7 +271,7 @@ async fn test_shutdown_stops_drainers() {
         let mut buf = sender.acquire(elem_bytes);
         buf[0] = i;
         buf[1] = 0;
-        if tokio::time::timeout(Duration::from_millis(50), sender.push(buf))
+        if tokio::time::timeout(Duration::from_millis(50), sender.push(buf, None))
             .await
             .is_err()
         {

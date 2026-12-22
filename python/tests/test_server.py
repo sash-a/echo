@@ -158,7 +158,7 @@ class TestMultipleActors:
 
 class TestZeroCopy:
     def test_arrays_are_views_not_copies(self):
-        server = _Server(shapes=[[4]], dtype_sizes=[4], batch_size=1, num_buffers=2)
+        server = _Server(shapes=[[4]], dtype_sizes=[4], batch_size=1, capacity=2)
         server.submit([np.zeros(4, dtype=np.float32).tobytes()])
         result = server.sample()
         assert result is not None
@@ -167,7 +167,7 @@ class TestZeroCopy:
         server.shutdown()
 
     def test_data_correct_pool_cycling(self):
-        server = _Server(shapes=[[2]], dtype_sizes=[1], batch_size=2, num_buffers=3)
+        server = _Server(shapes=[[2]], dtype_sizes=[1], batch_size=2, capacity=6)
 
         expected_batches = [
             ([1, 2], [3, 4]),
@@ -190,7 +190,7 @@ class TestZeroCopy:
 
     def test_data_correct_across_sequential_batches(self, make_server, make_client):
         example = {"obs": np.zeros((2,), dtype=np.float32)}
-        server, port = make_server(example, batch_size=1, transport="tcp", num_buffers=3)
+        server, port = make_server(example, batch_size=1, transport="tcp", capacity=3)
         client = make_client("tcp", "localhost", port, example, max_inflight_msgs=32)
 
         client.send({"obs": np.array([1.0, 2.0], dtype=np.float32)})
@@ -205,10 +205,10 @@ class TestZeroCopy:
         np.testing.assert_array_almost_equal(sample2.batch["obs"], [[3.0, 4.0]])
         np.testing.assert_array_almost_equal(saved, [[1.0, 2.0]])
 
-    def test_num_buffers_accepted(self):
+    def test_capacity_accepted(self):
         example = {"obs": np.zeros((2,), dtype=np.float32)}
         for n in [2, 3, 5]:
-            s = Server(example, batch_size=10, num_buffers=n)
+            s = Server(example, batch_size=10, capacity=10 * n)
             s.close()
 
 
@@ -280,7 +280,7 @@ class TestSubmit:
 
     def test_submit_sequential_batches(self):
         example = {"val": np.zeros((1,), dtype=np.int32)}
-        server = Server(example, batch_size=2, num_buffers=3)
+        server = Server(example, batch_size=2, capacity=6)
 
         for i in range(4):
             server.submit({"val": np.array([i * 2], dtype=np.int32)})
@@ -292,7 +292,7 @@ class TestSubmit:
         server.close()
 
     def test_submit_rejects_wrong_array_count_and_byte_length(self):
-        single = _Server(shapes=[[4]], dtype_sizes=[4], batch_size=1, num_buffers=2)
+        single = _Server(shapes=[[4]], dtype_sizes=[4], batch_size=1, capacity=2)
         try:
             with pytest.raises(ValueError, match="expected 1 arrays, got 2"):
                 single.submit([bytes(16), bytes(16)])
@@ -303,7 +303,7 @@ class TestSubmit:
         finally:
             single.shutdown()
 
-        multi = _Server(shapes=[[2], [3]], dtype_sizes=[1, 2], batch_size=1, num_buffers=2)
+        multi = _Server(shapes=[[2], [3]], dtype_sizes=[1, 2], batch_size=1, capacity=2)
         try:
             with pytest.raises(ValueError, match="expected 2 arrays, got 1"):
                 multi.submit([bytes(2)])
@@ -321,6 +321,49 @@ class TestSubmit:
                 server.submit({"obs": np.zeros((2,), dtype=np.float32)})
         finally:
             server.close()
+
+    def test_submit_blocks_on_backpressure_and_wakes_on_sample(self):
+        import threading
+
+        example = {"val": np.zeros((1,), dtype=np.int32)}
+        server = Server(example, batch_size=2, capacity=4)
+        for i in range(4):
+            server.submit({"val": np.array([i], dtype=np.int32)})
+
+        done = threading.Event()
+
+        def submit_fifth():
+            server.submit({"val": np.array([4], dtype=np.int32)})
+            done.set()
+
+        t = threading.Thread(target=submit_fifth, daemon=True)
+        t.start()
+        try:
+            assert not done.wait(timeout=0.05)
+            assert server.sample() is not None
+            assert server.sample() is not None
+            assert done.wait(timeout=2.0)
+        finally:
+            server.close()
+            t.join(timeout=2.0)
+
+    def test_raw_server_submit_rejects_non_float_priority(self):
+        from echo.echo import Prioritised
+
+        raw = _Server(
+            shapes=[[1]],
+            dtype_sizes=[4],
+            batch_size=2,
+            capacity=4,
+            chunk_size=2,
+            sampler=Prioritised(),
+        )
+        try:
+            for bad in [True, False, 1]:
+                with pytest.raises(ValueError, match="priority must be a float"):
+                    raw.submit([bytes(4)], priority=bad)
+        finally:
+            raw.shutdown()
 
 
 class TestDatasetIter:

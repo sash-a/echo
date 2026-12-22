@@ -1,14 +1,10 @@
 # Store
 
-`src/store.rs` coordinates the replay buffer. `Store<S: Sampler, L: RateLimiter>`
-owns the pre-allocated [`RingBuffer`](ring-buffer.md), the atomic
-[`Claimed`](#claimed-and-committed) and [`Committed`](#claimed-and-committed)
-structs, the [`Sampler`](sampler.md), the `RateLimiter`, and
-the sole consumer/producer park-wake primitives.
-
-`Store` is monomorphised across the 3 `Sampler`s × 2 `RateLimiter`s (6
-combinations) so the hot path has no dynamic dispatch, and erased once behind
-`StoreOps` for `PyServer` and inside [`DrainerPool::new<S, L>`](ingress.md).
+`src/store.rs` coordinates the replay buffer. `Store` owns the pre-allocated
+[`RingBuffer`](ring-buffer.md), [`Claimed` and `Committed`](#claimed-and-committed) from
+`src/insert.rs`, a boxed [`Sampler`](sampler.md), an optional
+[`RateLimiter`](sampler.md#rate-limiter), and the consumer/producer park-wake
+primitives.
 
 ## Sizing & headroom
 
@@ -24,7 +20,7 @@ combinations) so the hot path has no dynamic dispatch, and erased once behind
 `RingBuffer` only knows `R`. The consumer-advanced `write_limit` starts at
 logical `capacity`.
 
-## `Claimed` and `Committed`
+## `Claimed` and `Committed` {#claimed-and-committed}
 
 Both structs use cache-padded atomics with interior mutability and are passed by
 shared reference (`&Claimed`, `&Committed`) to `Sampler` — never behind a mutex.
@@ -39,15 +35,14 @@ shared reference (`&Claimed`, `&Committed`) to `Sampler` — never behind a mute
 All positions are absolute (`usize` growing monotonically) and modded by `R`
 only when addressing physical `Slot`s.
 
-### Unified lock-free `try_claim_with`
+### Lock-free `Claimed::try_claim`
 
-Every `Sampler` shares one claim loop (`Claimed::try_claim_with`):
+Every `Sampler` shares one claim loop (`Claimed::try_claim(want, rate_limiter, metrics)`):
 
 1. Load `claimed` (`Relaxed`) and `write_limit` (`Acquire`).
 2. If `claimed >= write_limit`, return `None`.
-3. Recompute `max_allowance = allowance_for(claimed)` on every CAS attempt so
-   concurrent drainers never overshoot a shared `RateLimiter` (always
-   `usize::MAX` when `L::IS_UNCONSTRAINED`).
+3. Recompute `max_allowance` from `rate_limiter.insert_allowance(claimed)` on
+   every CAS attempt (or `usize::MAX` when `rate_limiter` is `None`).
 4. Cap `n = want.min(write_limit - claimed).min(in_chunk).min(max_allowance)`
    where `in_chunk = chunk_size - (claimed % chunk_size)`.
 5. CAS `claimed -> claimed + n`. On failure, record `cas_failure` (detailed
@@ -76,78 +71,46 @@ Only the caller whose `fetch_add(n)` lands the counter at `(lap + 1) * chunk_siz
 loops to advance `committed_head` via CAS while subsequent chunks have also
 reached their own lap targets. `SeqCst` orders chunk completion with
 `committed_head` advancement across threads and publishes both payload bytes
-and optional `initial_priorities` written under claim. Because counters are
-never reset, there is no reset mutex and no ABA hazard across wrap-arounds.
+and optional `initial_priorities` written under claim.
 
 ## The claim-write-commit dance
 
-`insert(samples, priorities, metrics)` (async, drainer pool) and
-`StoreOps::submit(sample, priority)` (synchronous `block_on` wrapper used by
-in-process `submit()`) follow the same three steps:
+`Store::insert(samples, priorities, metrics)` is the single insert path (used by
+both the async drainer pool and in-process `submit()` via a small `block_on`
+helper in `src/py_bindings/mod.rs`):
 
-1. **Claim.** Call `claimed.try_claim_with(...)` to get `(start, n)` within one
-   `Chunk`.
+1. **Claim.** Call `claimed.try_claim(samples.len() - done, rate_limiter, metrics)`.
 2. **Write.** Copy each array slice into `ring.slot_mut(slot, j)`. When
-   `S::HAS_PRIORITIES`, also call `sampler.write_initial_priority(slot, p)`
-   while holding the uncommitted `Chunk` (zero extra atomics).
+   `self.has_priorities`, also call `sampler.write_initial_priority(slot, p)`
+   while holding the uncommitted `Chunk`.
 3. **Commit.** Call `committed.commit(start, n)`. If `committed_head` advances
-   (`Some((old, new))`), call `maybe_notify_consumer()`.
+   and `is_sample_ready()` is true, notify the consumer.
 
-When `try_claim_with` returns `None`:
+If `try_claim` returns `None`, `wait_for_space()` registers
+`space_available.notified()`, increments `producer_waiters` (`SeqCst` via
+`WaiterGuard`), rechecks `shutdown` and `claimed.has_space(rate_limiter)`
+(`SeqCst`), and awaits `space_available`.
 
-- Async callers (`insert`) call `wait_for_space()` and await `space_available`.
-- Sync callers (`StoreOps::submit`) poll `insert` via a minimal `block_on` helper
-  backed by `std::thread::park()` until `space_available` fires or `shutdown` is
-  set.
-
-## Centralised park/wake & `WaiterGuard`
+## Centralised park/wake
 
 `Store` owns the sole blocking primitives; `Sampler` and `RateLimiter` never
 lock or park:
 
-- **Consumer wake:** `consumer_mu: Mutex<()>` + `consumer_cv: Condvar`. The
-  mutex protects no data state; it only closes the check-then-park window in
-  `sample()`. Drainers notify when `committed_head` advances and
-  `is_sample_ready()` is true.
-- **Producer wake:** `space_available: Notify` guarded by
-  `producer_waiters: CachePadded<AtomicUsize>` and RAII `WaiterGuard`.
-  `wait_for_space()` registers `space_available.notified()` *before*
-  incrementing `producer_waiters` (`SeqCst`), rechecks `shutdown` and
-  `can_claim_any()`, and awaits only if still blocked. `WaiterGuard::drop`
-  decrements the counter even if the awaiting task is cancelled. On the
-  consumer side, `maybe_wake_producers()` loads `producer_waiters` (`SeqCst`)
-  and skips `notify_waiters()` when nobody is waiting.
-- **Shutdown:** `shutdown()` sets `shutdown = true` (`SeqCst`), calls
-  `consumer_cv.notify_all()` under `consumer_mu`, and calls
-  `space_available.notify_waiters()`.
+- **Consumer wake:** `consumer_mu: Mutex<()>` + `consumer_cv: Condvar`.
+- **Producer wake:** `space_available: Notify` guarded by `producer_waiters`
+  so `maybe_wake_producers()` skips `notify_waiters()` when nobody is waiting.
+- **Shutdown:** sets `shutdown = true` (`SeqCst`), notifies `consumer_cv`, and
+  calls `space_available.notify_waiters()`.
 
 ## Consumer path & `release_previous`
 
 On entry to `sample()` / `try_sample()`:
 
-1. `release_and_maybe_wake()` calls `sampler.release_previous(&self.claimed)`.
-   For `Fifo`, this advances `write_limit` by `batch_size` (releasing the
-   previous batch's slots) and wakes waiting producers. For `Uniform` and
-   `Prioritised`, it returns `false` because `write_limit` only advances after
-   gathering into the ping-pong staging buffer.
-2. Wait until `is_sample_ready()` is true (checks `sampler.is_ready(...)`, and
-   when `!L::IS_UNCONSTRAINED`, checks `rate_limiter.can_sample(live, head)`).
-3. `finish_sample()` calls `sampler.sample(&self.ring, &self.claimed, &self.committed)`
-   and calls `rate_limiter.on_sample(view.count)`. If either reports producers
-   may now proceed, it calls `maybe_wake_producers()`.
-
-## Type-erasure seam (`StoreOps`)
-
-`StoreOps` is an object-safe trait implemented for every `Store<S, L>`:
-
-- `size()`
-- `has_priorities()`
-- `sample()`
-- `submit(sample, priority)`
-- `update_priorities(keys, priorities)`
-- `shutdown()`
-
-`PyServer` holds `Arc<dyn StoreOps>`, keeping Python bindings independent of
-the sampler/rate-limiter type parameters while all Rust hot paths remain
-monomorphised. `DrainerPool::new<S, L>` takes `Arc<Store<S, L>>` directly and
-monomorphises `drainer_task<S, L>` per pool.
+1. Call `sampler.release_previous(&self.claimed)` and wake producers if it
+   returns `true` (`Fifo` advances `write_limit` by `batch_size`; `Uniform` and
+   `Prioritised` return `false` because they advance `write_limit` after
+   gathering into ping-pong staging buffers).
+2. Check `is_sample_ready()` (computes `live_size` once, checks
+   `live >= batch_size`, and consults `rate_limiter.can_sample`).
+3. Call `finish_sample()`, which invokes `sampler.sample(...)` and
+   `rate_limiter.on_sample(view.count)`, waking producers if either moved.

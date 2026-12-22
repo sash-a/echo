@@ -169,7 +169,7 @@ def _assert_close_unblocks_sample(server: Server) -> None:
 class TestFifoBitIdenticalness:
     def test_in_process_wrap_around_bit_identical(self):
         example = _make_example()
-        server = Server(example=example, batch_size=4, num_buffers=2)
+        server = Server(example=example, batch_size=4, capacity=8)
         try:
             _assert_wrap_around_batches(server, server.submit, batch_size=4, num_batches=6)
         finally:
@@ -177,18 +177,18 @@ class TestFifoBitIdenticalness:
 
     def test_tcp_single_client_wrap_around_bit_identical(self, make_server, make_client):
         example = _make_example()
-        server, port = make_server(example, batch_size=4, num_buffers=2)
+        server, port = make_server(example, batch_size=4, capacity=8)
         client = make_client("tcp", "127.0.0.1", port, example, max_inflight_msgs=32)
         _assert_wrap_around_batches(server, client.send, batch_size=4, num_batches=6)
 
     def test_in_process_and_tcp_produce_identical_bytes(self, make_server, make_client):
         example = _make_example()
         batch_size = 4
-        num_buffers = 2
+        capacity = batch_size * 2
         num_batches = 6
 
-        inproc_server = Server(example=example, batch_size=batch_size, num_buffers=num_buffers)
-        tcp_server, port = make_server(example, batch_size=batch_size, num_buffers=num_buffers)
+        inproc_server = Server(example=example, batch_size=batch_size, capacity=capacity)
+        tcp_server, port = make_server(example, batch_size=batch_size, capacity=capacity)
         client = make_client("tcp", "127.0.0.1", port, example, max_inflight_msgs=32)
 
         try:
@@ -219,7 +219,7 @@ class TestConcurrentMultiActorFifo:
         num_batches = total_samples // batch_size
         expected_meta = [((batch_size,) + leaf.shape, leaf.dtype) for leaf in example_leaves]
 
-        server, port = make_server(example, batch_size=batch_size, num_buffers=2)
+        server, port = make_server(example, batch_size=batch_size, capacity=batch_size * 2)
         barrier = threading.Barrier(num_actors, timeout=5.0)
         errors: list[BaseException] = []
         errors_lock = threading.Lock()
@@ -282,7 +282,7 @@ class TestConcurrentMultiActorFifo:
 class TestZeroCopyContract:
     def test_sample_returns_non_owning_views(self):
         example = _make_example()
-        server = Server(example=example, batch_size=2, num_buffers=2)
+        server = Server(example=example, batch_size=2, capacity=4)
         try:
             _assert_sample_views_non_owning(server, server.submit, batch_size=2)
         finally:
@@ -290,16 +290,16 @@ class TestZeroCopyContract:
 
     def test_sample_views_non_owning_over_tcp(self, make_server, make_client):
         example = _make_example()
-        server, port = make_server(example, batch_size=2, num_buffers=2)
+        server, port = make_server(example, batch_size=2, capacity=4)
         client = make_client("tcp", "127.0.0.1", port, example)
         _assert_sample_views_non_owning(server, client.send, batch_size=2)
 
     def test_dataset_iter_copy_true_survives_wrap_around(self):
         example = _make_example()
         batch_size = 3
-        num_buffers = 2
+        capacity = batch_size * 2
         num_batches = 6
-        server = Server(example=example, batch_size=batch_size, num_buffers=num_buffers)
+        server = Server(example=example, batch_size=batch_size, capacity=capacity)
         it = server.dataset_iter(copy=True)
         retained: list[Sample] = []
         expected_batches: list[dict] = []
@@ -326,9 +326,8 @@ class TestSampleInfoInvariants:
     def test_in_process_sample_info_invariants(self):
         example = _make_example()
         batch_size = 4
-        num_buffers = 3
-        capacity = batch_size * num_buffers
-        server = Server(example=example, batch_size=batch_size, num_buffers=num_buffers)
+        capacity = batch_size * 3
+        server = Server(example=example, batch_size=batch_size, capacity=capacity)
         try:
             for i in range(batch_size):
                 server.submit(_make_sample(i))
@@ -357,14 +356,13 @@ class TestSampleInfoInvariants:
     def test_tcp_active_connections_and_samples_inserted_total(self):
         example = _make_example()
         batch_size = 4
-        num_buffers = 4
-        capacity = batch_size * num_buffers
+        capacity = batch_size * 4
         port = free_port()
         server = Server(
             example=example,
             batch_size=batch_size,
             transport=TcpTransport(port=port),
-            num_buffers=num_buffers,
+            capacity=capacity,
         )
         server.start()
 
@@ -421,12 +419,11 @@ class TestSampleInfoInvariants:
     def test_tcp_push_blocked_count_under_backpressure(self, make_server, make_client):
         example = {"x": np.zeros((4,), dtype=np.float32)}
         batch_size = 2
-        num_buffers = 2
-        capacity = batch_size * num_buffers
+        capacity = batch_size * 2
         total_sent = 512
         total_batches = total_sent // batch_size
 
-        server, port = make_server(example, batch_size=batch_size, num_buffers=num_buffers)
+        server, port = make_server(example, batch_size=batch_size, capacity=capacity)
         # High client inflight cap forces backpressure on the server side.
         client = make_client("tcp", "127.0.0.1", port, example, max_inflight_msgs=1024)
 
@@ -456,9 +453,9 @@ class TestSampleInfoInvariants:
 
 class TestCleanShutdown:
     def test_close_unblocks_waiting_sample_in_process(self):
-        server = Server(example=_make_example(), batch_size=4, num_buffers=2)
+        server = Server(example=_make_example(), batch_size=4, capacity=8)
         _assert_close_unblocks_sample(server)
 
     def test_close_unblocks_waiting_sample_tcp(self, make_server):
-        server, _port = make_server(_make_example(), batch_size=4, num_buffers=2)
+        server, _port = make_server(_make_example(), batch_size=4, capacity=8)
         _assert_close_unblocks_sample(server)

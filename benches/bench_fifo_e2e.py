@@ -171,7 +171,7 @@ def run_benchmark(
         example,
         batch_size=batch_size,
         transport=TcpTransport(port=0),
-        num_buffers=num_buffers,
+        capacity=batch_size * num_buffers,
     )
     clients: list[TcpClient] = []
     threads: list[threading.Thread] = []

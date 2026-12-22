@@ -12,8 +12,7 @@ pytree with those exact shapes too. Mismatches are rejected at handshake
 
 Pass [`sampler`](samplers.md) (`Fifo`, `Uniform`, or `Prioritised`) and
 [`rate_limiter`](samplers.md#rate-limiters) (`MinSize` or
-`SampleToInsertRatio`) along with `capacity`, `chunk_size`, and optional
-`write_headroom` to configure replay behaviour. See the
+`SampleToInsertRatio`) to configure replay behaviour. See the
 [Replay buffers & rate limiters guide](../guides/replay-buffers.md).
 
 ::: echo.server.Server

@@ -15,13 +15,12 @@ For exact parameter lists and defaults, see the
 | [`Uniform`](../api/samplers.md#uniform) | Without replacement, uniform over live window | `min(64, batch_size)` | auto (see below) | `keys`, `probabilities` (`1/live`) | `2 * batch_size * bytes_per_sample` |
 | [`Prioritised`](../api/samplers.md#prioritised) | Without replacement, `p_i ** alpha` | `min(64, batch_size)` | auto (see below) | `keys`, `probabilities`, `priorities` | `2 * batch_size * bytes_per_sample` |
 
-Existing `Server(example, batch_size, num_buffers=...)` calls default to
-`sampler=Fifo()` and `rate_limiter=None` (unconstrained).
+Existing `Server(example, batch_size)` calls default to `capacity = 3 * batch_size`,
+`sampler=Fifo()`, and `rate_limiter=None` (unconstrained).
 
 ## Sizing: `capacity`, `chunk_size`, and `write_headroom`
 
-For replay buffers, pass logical item `capacity` instead of `num_buffers`
-(the two are mutually exclusive):
+Pass logical item `capacity` (optional; defaults to `3 * batch_size`):
 
 ```python
 from echo import Server, Uniform
@@ -104,8 +103,8 @@ Key behaviours:
   from any thread and applies lazily before the next `sample()`. Stale `keys`
   whose slots have already been overwritten are silently ignored. Calling it
   on a non-`Prioritised` server raises `RuntimeError`.
-- **Validation:** Priorities must be finite and `>= 0.0` (booleans, negatives,
-  `NaN`, and `inf` raise `ValueError`).
+- **Validation:** Priorities must be finite floats `>= 0.0` (non-floats,
+  negatives, `NaN`, and `inf` raise `ValueError`).
 - **Zero priority & fallback:** `0.0` is accepted and gives zero selection
   weight (even when `priority_exponent == 0.0`). If fewer than `batch_size`
   live items have positive priority, the remaining slots are filled uniformly

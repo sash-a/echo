@@ -4,9 +4,9 @@
 an instance is passed to `Server(transport=...)` and the class itself has
 no methods to call directly.
 
-TCP v2 automatically negotiates `has_priority` from the server's `Sampler`
-(`1` for `Prioritised`, `0` for `Fifo` and `Uniform`). For the wire format and
-custom transport extension story, see [Transports](../guides/transports.md).
+TCP v2 negotiates `has_priority` from the server's `Sampler` (`1` for
+`Prioritised`, `0` for `Fifo` and `Uniform`). For the user-facing tradeoff and the extension story for custom
+transports (gRPC, RDMA, …), see [Transports](../guides/transports.md).
 
 ## TcpTransport
 

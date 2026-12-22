@@ -318,7 +318,7 @@ class TestPrioritisedValidation:
 
     @pytest.mark.parametrize(
         "bad_priority",
-        [-1.0, float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), np.bool_(False)],
+        [-1.0, float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), np.bool_(False), 1],
     )
     def test_invalid_submit_priority_raises_value_error(self, bad_priority):
         server = Server(

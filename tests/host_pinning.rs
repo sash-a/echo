@@ -19,10 +19,9 @@ use echo::host_pinning::resolve::{
     api, candidates, scan_mapped_runtimes, search_wheel_roots, Rung,
 };
 use echo::host_pinning::{pin_all, unpin_all, CudaApi, PinError, Region, RegisterFn, CUDA_SUCCESS};
-use echo::rate_limiter::Unconstrained;
 use echo::ring_buf::RingBuffer;
-use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Uniform};
-use echo::store::{Store, StoreOps};
+use echo::sampler::{default_headroom, Fifo, Prioritised, Uniform};
+use echo::store::Store;
 
 // ===========================================================================
 // Resolution: the three-rung ladder
@@ -375,7 +374,7 @@ fn a_ring_buffer_whose_registration_fails_leaves_nothing_registered() {
 fn store_pin_with_registers_rolls_back_and_unregisters_on_drop() {
     let api = stub_api(stub_register_ok);
     let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![32], 4)];
-    let mut store = Store::new(specs, 2, 4, Fifo::new(2), Unconstrained, None);
+    let mut store = Store::new(specs, 2, 4, Box::new(Fifo::new(2)), None, None);
     store
         .pin_with(api)
         .expect("stubbed store registration should succeed");
@@ -394,7 +393,7 @@ fn store_pin_with_registers_rolls_back_and_unregisters_on_drop() {
         ArraySpec::new(vec![16], 4),
         ArraySpec::new(vec![16], 4),
     ];
-    let mut store = Store::new(specs, 2, 4, Fifo::new(2), Unconstrained, None);
+    let mut store = Store::new(specs, 2, 4, Box::new(Fifo::new(2)), None, None);
     store.pin_with(api).expect_err("the third array should fail");
 
     let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
@@ -403,17 +402,17 @@ fn store_pin_with_registers_rolls_back_and_unregisters_on_drop() {
     assert_eq!(UNREGISTERED.with(|c| c.borrow().clone()), after_rollback);
 }
 
-#[test]
-fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters() {
+#[tokio::test(flavor = "multi_thread")]
+async fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters() {
     let api = stub_api(stub_register_ok);
     let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![32], 4)];
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let batch_size = 2;
     let capacity = 8;
     let chunk_size = 2;
-    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let sampler = Uniform::new(slot_bytes, batch_size, capacity, chunk_size, headroom, false, Some(1));
-    let mut store = Store::new(specs, batch_size, capacity, sampler, Unconstrained, None);
+    let mut store = Store::new(specs, batch_size, capacity, Box::new(sampler), None, None);
 
     store
         .pin_with(api)
@@ -430,8 +429,8 @@ fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters()
     let s1: Vec<u8> = std::iter::repeat_n(3u8, 64)
         .chain(std::iter::repeat_n(4u8, 128))
         .collect();
-    StoreOps::submit(&store, &s0, None);
-    StoreOps::submit(&store, &s1, None);
+    store.insert(&[s0.as_slice()], None, None).await;
+    store.insert(&[s1.as_slice()], None, None).await;
     let v1 = store.try_sample().unwrap();
     let v2 = store.try_sample().unwrap();
     for view in [&v1, &v2] {
@@ -450,7 +449,7 @@ fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters()
     let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![16], 4)];
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let sampler = Uniform::new(slot_bytes, 2, 8, 2, 2, false, Some(1));
-    let mut store = Store::new(specs, 2, 8, sampler, Unconstrained, None);
+    let mut store = Store::new(specs, 2, 8, Box::new(sampler), None, None);
     store.pin_with(api).expect_err("the third staging region should fail");
 
     let after_rollback = UNREGISTERED.with(|c| c.borrow().clone());
@@ -462,15 +461,15 @@ fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters()
     );
 }
 
-#[test]
-fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregisters() {
+#[tokio::test(flavor = "multi_thread")]
+async fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregisters() {
     let api = stub_api(stub_register_ok);
     let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![32], 4)];
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let batch_size = 2;
     let capacity = 8;
     let chunk_size = 2;
-    let headroom = default_uniform_headroom(chunk_size, batch_size);
+    let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let sampler = Prioritised::new(
         slot_bytes,
         batch_size,
@@ -481,7 +480,7 @@ fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregiste
         false,
         Some(1),
     );
-    let mut store = Store::new(specs, batch_size, capacity, sampler, Unconstrained, None);
+    let mut store = Store::new(specs, batch_size, capacity, Box::new(sampler), None, None);
 
     store
         .pin_with(api)
@@ -497,8 +496,8 @@ fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregiste
     let s1: Vec<u8> = std::iter::repeat_n(3u8, 64)
         .chain(std::iter::repeat_n(4u8, 128))
         .collect();
-    StoreOps::submit(&store, &s0, Some(1.0));
-    StoreOps::submit(&store, &s1, Some(2.0));
+    store.insert(&[s0.as_slice()], Some(&[Some(1.0)]), None).await;
+    store.insert(&[s1.as_slice()], Some(&[Some(2.0)]), None).await;
     let v1 = store.try_sample().unwrap();
     let v2 = store.try_sample().unwrap();
     for view in [&v1, &v2] {
@@ -516,7 +515,7 @@ fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregiste
     let specs = vec![ArraySpec::new(vec![16], 4), ArraySpec::new(vec![16], 4)];
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let sampler = Prioritised::new(slot_bytes, 2, 8, 2, 2, 1.0, false, Some(1));
-    let mut store = Store::new(specs, 2, 8, sampler, Unconstrained, None);
+    let mut store = Store::new(specs, 2, 8, Box::new(sampler), None, None);
     store
         .pin_with(api)
         .expect_err("the third staging region should fail");

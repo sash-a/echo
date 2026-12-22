@@ -85,20 +85,18 @@ class _Server:
         dtype_sizes: Sequence[int],
         batch_size: int,
         transport: TcpTransport | None = None,
-        num_buffers: int | None = None,
-        num_drainers: int = 8,
-        producer_queue_size: int = 8,
-        pin_host_memory: bool = False,
         capacity: int | None = None,
         chunk_size: int | None = None,
         write_headroom: int | None = None,
         sampler: Fifo | Uniform | Prioritised | None = None,
         rate_limiter: MinSize | SampleToInsertRatio | None = None,
+        num_drainers: int = 8,
+        producer_queue_size: int = 8,
+        pin_host_memory: bool = False,
     ) -> None: ...
     @property
     def port(self) -> int: ...
     def start(self) -> None: ...
-    def has_priorities(self) -> bool: ...
     def sample(self) -> tuple[list[np.ndarray[Any, np.dtype[np.uint8]]], SampleInfo] | None: ...
     def submit(self, data: Sequence[bytes], priority: float | None = None) -> None: ...
     def update_priorities(

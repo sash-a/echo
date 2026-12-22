@@ -63,7 +63,7 @@ class TestUniformSampling:
             server.close()
 
     def test_fifo_leaves_replay_metadata_none(self):
-        server = Server(EXAMPLE, batch_size=2, num_buffers=2, sampler=Fifo())
+        server = Server(EXAMPLE, batch_size=2, capacity=4, sampler=Fifo())
         try:
             server.submit(_sample_item(0))
             server.submit(_sample_item(1))
@@ -223,16 +223,13 @@ class TestReplayConfigValidation:
             {"batch_size": 4, "capacity": 10, "chunk_size": 4, "sampler": Uniform()},
             {"batch_size": 8, "capacity": 6, "chunk_size": 2, "sampler": Uniform()},
             {"batch_size": 4, "capacity": 4, "chunk_size": 4, "sampler": Uniform()},
-            {"batch_size": 4, "capacity": 16, "num_buffers": 4},
-            {"batch_size": 4, "num_buffers": 1},
-            {"batch_size": 4, "num_buffers": 0},
             {"batch_size": 4, "capacity": 16, "chunk_size": 2, "sampler": Fifo()},
             {"batch_size": 4, "capacity": 16, "write_headroom": 4, "sampler": Fifo()},
             {"batch_size": 4, "capacity": 16, "write_headroom": 4},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": 0, "sampler": Uniform()},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": -4, "sampler": Uniform()},
             {"batch_size": 4, "capacity": 16, "chunk_size": 4, "write_headroom": 6, "sampler": Uniform()},
-            {"batch_size": 1 << 62, "num_buffers": 3, "write_headroom": 1 << 62, "sampler": Uniform()},
+            {"batch_size": 1 << 62, "write_headroom": 1 << 62, "sampler": Uniform()},
             {"batch_size": 4, "sampler": "uniform"},
         ],
     )

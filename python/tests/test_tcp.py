@@ -285,7 +285,7 @@ class TestTcpPriority:
 
     @pytest.mark.parametrize(
         "bad_priority",
-        [True, False, np.bool_(True), -0.1, float("nan"), float("inf"), float("-inf")],
+        [True, False, np.bool_(True), 1, -0.1, float("nan"), float("inf"), float("-inf")],
     )
     def test_prioritised_rejects_invalid_priority(self, bad_priority):
         example = {"obs": np.zeros((4,), dtype=np.float32)}

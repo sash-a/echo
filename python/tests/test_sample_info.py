@@ -13,9 +13,9 @@ from echo.server import Sample
 from conftest import free_port, wait_for_listen
 
 
-def _make_server(batch_size: int = 2, num_buffers: int = 3) -> Server:
+def _make_server(batch_size: int = 2, capacity: int = 6) -> Server:
     example = {"x": np.zeros((4,), dtype=np.float32)}
-    return Server(example=example, batch_size=batch_size, num_buffers=num_buffers)
+    return Server(example=example, batch_size=batch_size, capacity=capacity)
 
 
 def test_sample_returns_sample_object():
@@ -55,7 +55,7 @@ def test_active_connections_reflects_clients():
         example=example,
         batch_size=2,
         transport=TcpTransport(port=port),
-        num_buffers=4,
+        capacity=8,
     )
     server.start()
     wait_for_listen(port)
@@ -86,7 +86,7 @@ def test_active_connections_reflects_clients():
         sample = collected[-1]
         assert sample.info.active_connections >= 2
         assert sample.info.push_blocked_count == 0
-        capacity = 2 * 4  # batch_size * num_buffers
+        capacity = 2 * 4
         assert 0 <= sample.info.store_size <= capacity
     finally:
         if c1 is not None:
@@ -106,7 +106,7 @@ def test_push_blocked_rises_under_backpressure():
         example=example,
         batch_size=2,
         transport=TcpTransport(port=port),
-        num_buffers=2,
+        capacity=4,
     )
     server.start()
     wait_for_listen(port)
@@ -149,7 +149,7 @@ def test_reset_histograms_clears_window_in_sample_info():
         example=example,
         batch_size=2,
         transport=TcpTransport(port=port),
-        num_buffers=4,
+        capacity=8,
     )
     server.start()
     wait_for_listen(port)

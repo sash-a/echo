@@ -1,94 +1,92 @@
 # Rust internals: overview
 
-This section maps how the Rust core is put together so a reader can navigate
-the source without duplicating what each module's doc comments say.
+This section walks through how the Rust side is put together. The goal is
+to give a reader enough of a map to navigate the source, not to repeat what
+the comments in each file already say.
 
 ## What it has to do
 
-A single learner consumes one batch per training step while rollout workers
-(possibly hundreds of them) produce individual transitions. Python-side
-pytree flatten/unflatten is unavoidable; everything inside Rust is designed to
-stay lock-free on the insert hot path and bounded by memory bandwidth.
+A learner produces one batch every training step. Rollout workers (possibly
+hundreds of them) produce one sample every env step. The Python-side
+flatten/unflatten is unavoidable; everything else is bounded by memory
+bandwidth.
 
-- **No per-sample allocation on the consumer side.** `RingBuffer` allocates
-  one contiguous buffer per array; `Uniform` and `Prioritised` also allocate
-  two ping-pong `Staging Buffer`s upfront.
-- **No mutex on the data path.** Many producers claim slots with one CAS on a
-  monotonic `claimed` cursor and commit chunks with one `fetch_add`; the single
-  consumer owns `write_limit` advancement, `SumTree`, and staging buffers.
-- **Drop the GIL while blocking.** `sample()` parks on a Rust `Condvar` (and
-  in-process `submit()` drops the GIL while parking on `space_available`), not
-  on a Python lock.
+That gives a few constraints:
+
+- **No per-sample allocation on the consumer side.** Pre-allocate one
+  contiguous buffer per array, slice into it.
+- **No mutex around the hot path.** Many producers, one consumer; use a
+  CAS on a write cursor and per-batch atomic counters.
+- **Drop the GIL while blocking.** The consumer's `sample()` parks on a
+  Rust condvar, not on a Python lock.
 
 ## Data flow
 
 ```text
-Python actor                Rust server                            Python learner
-─────────────              ─────────────────────────              ──────────────
-client.send(pytree, prio?)
+Python actor                Rust server                       Python learner
+─────────────              ────────────────────              ──────────────
+client.send(pytree)
   │ flatten + concat
   ▼
-  ──── TCP v2 ────────►  transport task
-                          │ push / push_with_priority
-                          ▼
-                        SPSC queue (one per connection)
-                          │
-                          ▼ [drainer wakes via Notify]
-                        drainer task
-                          │ pop, batch, Claimed::try_claim_with (CAS)
-                          │ memcpy into RingBuffer (+ initial priority if Prioritised)
-                          │ Committed::commit (monotonic chunk fetch_add)
-                          ▼
-                        RingBuffer (R = capacity + headroom)
-                          │ [head advanced & ready -> notify consumer]
-                          └────────── wake ────────────────────►  Store::sample()
-                                                                    │ Fifo: direct range_ptr view
-                                                                    │ Uniform/Prioritised: gather into ping-pong Staging Buffer
-                                                                    ▼
-                                                                  sample.batch (numpy views)
+  ──── TCP ─────────►  transport task
+                        │ push(bytes)
+                        ▼
+                      SPSC queue (one per connection)
+                        │
+                        ▼ [drainer wakes via Notify]
+                      drainer task
+                        │ pop, batch, Claimed::try_claim (CAS)
+                        │ memcpy into ring
+                        │ commit_batch (fetch_add)
+                        ▼
+                      ring buffer (pre-allocated)
+                        │ [last committer notifies consumer]
+                        └────────── wake ──────────────────►  server.sample()
+                                                                │ build numpy views
+                                                                ▼
+                                                              sample.batch (zero-copy)
 ```
 
 ## Module map
 
 | File | Role |
 |---|---|
-| [`transport/`](transport.md) | Accept TCP v2 connections, negotiate `has_priority`, push payloads (and optional priorities) into per-connection SPSC queues. |
-| [`ingress.rs`](ingress.md) | `DrainerPool` (monomorphised via `new<S, L>`). Owns the SPSC queues, drains them, calls `store.insert`. |
-| [`store.rs`](store.md) | Monomorphised `Store<S, L>` owning `RingBuffer`, `Claimed`, `Committed`, `Sampler`, `RateLimiter`, park/wake primitives, and the `StoreOps` type-erasure seam. |
-| [`ring_buf.rs`](ring-buffer.md) | Columnar pre-allocated `RingBuffer` with `UnsafeCell` interior mutability; knows only `slot_bytes` and raw `capacity`. |
-| [`sampler.rs`](sampler.md) | `Sampler` trait plus `Fifo`, `Uniform`, and `Prioritised` implementations. |
-| `staging.rs` | `PingPongStaging`: two contiguous staging banks used by scattered samplers (`Uniform`, `Prioritised`). See [Sampler & rate limiter](sampler.md). |
-| `sum_tree.rs` | Consumer-owned `f64` binary segment tree (`SumTree`) used by `Prioritised`. See [Sampler & rate limiter](sampler.md). |
-| `rate_limiter.rs` | `RateLimiter` trait plus `Unconstrained` (ZST) and `RatioLimiter` (`MinSize` / `SampleToInsertRatio`). See [Sampler & rate limiter](sampler.md). |
-| [`host_pinning/`](host-pinning.md) | Optional CUDA page-locking of the sampler's DMA source buffers. Resolves `libcudart` via `dlopen` with no build-time CUDA dependency. |
-| `metrics.rs` | Per-drainer counters + optional hdrhistograms (`detailed-metrics`). See [Reading metrics](../guides/metrics.md). |
-| `py_bindings.rs` | PyO3 layer. Validates config, constructs the monomorphised `Store<S, L>`, erases behind `Arc<dyn StoreOps>`, releases the GIL around `sample()`/`submit()`. |
-| `array_spec.rs` | Value type holding `shape` and `dtype_size` per flattened leaf. |
+| [`transport/`](transport.md) | Accept connections, push raw bytes into per-connection SPSC queues. |
+| [`ingress.rs`](ingress.md) | Drainer pool. Owns the SPSC queues, drains them, calls `store.insert`. |
+| [`store.rs`](store.md) | Owns the ring buffer, `Claimed`/`Committed`, sampler, and optional rate limiter. |
+| [`insert.rs`](store.md#claimed-and-committed) | `Claimed` and `Committed` atomic cursors and chunk counters. |
+| [`ring_buf.rs`](ring-buffer.md) | Raw pre-allocated buffer with `UnsafeCell` interior mutability; no synchronisation of its own. |
+| [`sampler/`](sampler.md) | `Sampler` trait (`mod.rs`) plus `fifo.rs`, `uniform.rs`, and `prioritised.rs`. |
+| `staging.rs` | Ping-pong staging buffers for `Uniform` and `Prioritised`. |
+| `sum_tree.rs` | Consumer-owned `f64` sum tree for `Prioritised`. |
+| `rate_limiter.rs` | Atomic `RateLimiter` for `MinSize` and `SampleToInsertRatio`. |
+| [`host_pinning/`](host-pinning.md) | Optional CUDA page-locking of the ring buffers. Off by default; resolves the runtime by `dlopen`, so no build-time CUDA dependency. |
+| `metrics.rs` | Per-drainer counters + optional hdrhistograms. See [Reading metrics](../guides/metrics.md). |
+| `py_bindings/` | PyO3 layer (`mod.rs` and `config.rs`). Constructs the `Store`, picks the transport, releases the GIL during `sample()` and `submit()`. |
+| `array_spec.rs` | Tiny value type: shape + dtype size per leaf. |
 
 ## Key design choices
 
-- **Pytree-agnostic Rust.** The server takes leaf shapes and dtype sizes at
-  construction and handles raw bytes thereafter. Structure stays in Python via
-  `optree`.
-- **Monomorphised hot path, single type-erasure seam.** `Store<S, L>` is
-  monomorphised across the 3 `Sampler`s × 2 `RateLimiter`s (`Unconstrained` /
-  `RatioLimiter`). Compile-time constants (`S::HAS_PRIORITIES`,
-  `L::IS_UNCONSTRAINED`) eliminate unused priority and rate-limiter checks on
-  `Fifo` and unconstrained builds. Types are erased once into `Arc<dyn StoreOps>`
-  for `PyServer` and inside `DrainerPool::new<S, L>`.
-- **Consumer-advanced `Write Limit` with `Headroom`.** Producers never evict
-  slots or advance a tail cursor. The consumer exclusively advances
-  `write_limit`, and `Store` sizes `RingBuffer` to `R = capacity + headroom`
-  (`headroom = 0` for `Fifo`). That guarantees every live readable slot is
-  disjoint from every writable slot with zero read pins and zero locks.
-- **Monotonic non-reset per-chunk commit counters.** Each `Chunk` counter grows
-  monotonically across ring laps (`target = (lap + 1) * chunk_size`), removing
-  reset races and ABA hazards while keeping one `fetch_add` per reservation.
-- **Per-connection SPSC instead of one MPSC.** Producers never contend with
-  each other on push; drainers fan in to the single `claimed` CAS cursor.
-- **Steady-state zero-allocation ingress.** Per-connection `Vec<u8>` pools of
-  depth `2Q + 1` recycle network buffers without `malloc`/`free` in steady
-  state. See [Ingress & drainers](ingress.md).
-- **Targeted host-memory pinning.** `Fifo` pins `RingBuffer`; `Uniform` and
-  `Prioritised` pin only their two ping-pong `Staging Buffer`s. See
-  [Host-memory pinning](host-pinning.md).
+- **Pytree-agnostic Rust.** The server receives shapes and dtype sizes at
+  construction, then only raw bytes. All structure handling stays in
+  Python where `optree` does it well and the Rust hot path stays simple.
+- **One memcpy per sample, ever.** Bytes are copied off the socket into
+  a `TransportQueueItem`, popped, then memcpy'd into the ring. The numpy
+  arrays yielded to Python are pointers into the ring; no further copy
+  unless the caller asks for one.
+- **Steady-state zero-allocation ingress.** The transport-side `Vec<u8>`
+  buffers cycle through a per-connection free pool sized for the
+  worst-case in-flight depth, so after a brief warm-up the ingress path
+  does no `malloc`/`free`. See [Ingress & drainers](ingress.md).
+- **Per-connection SPSC instead of one MPSC.** One queue per connection
+  means producers never contend with each other on the push path. The
+  drainers fan in from many SPSCs to one ring, and contention shows up
+  only at the `claimed` CAS, which is one CAS per *reservation*,
+  not per sample.
+- **Drainer pool, not one drainer per connection.** A few hundred
+  connections collapse to a fixed N drainers. Each drainer owns a subset
+  of SPSC queues and visits them in a per-round-rotated order; see
+  [Ingress & drainers](ingress.md).
+- **Commit-counter wake.** Drainers `fetch_add` into a monotonic per-chunk
+  atomic counter; whichever drainer's increment finishes the chunk advances
+  `committed_head` and wakes the consumer when ready. See [Store](store.md).

@@ -23,8 +23,6 @@ use crossbeam::queue::ArrayQueue;
 use tokio::sync::{mpsc, Notify};
 
 use crate::metrics::Metrics;
-use crate::rate_limiter::RateLimiter;
-use crate::sampler::Sampler;
 use crate::store::Store;
 
 /// Raw sample bytes (concatenated arrays in pytree order).
@@ -41,11 +39,7 @@ pub struct TransportQueueItem {
 }
 
 impl TransportQueueItem {
-    pub fn new(data: Sample, free_pool: Arc<ArrayQueue<Vec<u8>>>) -> Self {
-        Self::with_priority(data, None, free_pool)
-    }
-
-    pub fn with_priority(
+    pub fn new(
         data: Sample,
         priority: Option<f64>,
         free_pool: Arc<ArrayQueue<Vec<u8>>>,
@@ -90,12 +84,8 @@ impl SampleSender {
             .unwrap_or_else(|| vec![0u8; payload_size])
     }
 
-    pub async fn push(&self, data: Sample) {
-        self.push_with_priority(data, None).await;
-    }
-
-    pub async fn push_with_priority(&self, data: Sample, priority: Option<f64>) {
-        let mut entry = TransportQueueItem::with_priority(data, priority, self.free_pool.clone());
+    pub async fn push(&self, data: Sample, priority: Option<f64>) {
+        let mut entry = TransportQueueItem::new(data, priority, self.free_pool.clone());
         loop {
             // Register interest before the push so a notify_one racing with us
             // between a failed push and the await lands as a permit.
@@ -131,8 +121,7 @@ pub struct TransportHandle {
 }
 
 /// Pool of drainer tasks that read from per-connection SPSC queues
-/// and insert into the Store. Non-generic so callers can hold it without type
-/// parameters; `new` monomorphises `drainer_task<S, L>`.
+/// and insert into the Store.
 pub struct DrainerPool {
     _runtime: tokio::runtime::Runtime,
     /// Per-drainer channel used to hand off newly-accepted transports to the
@@ -146,8 +135,8 @@ pub struct DrainerPool {
 }
 
 impl DrainerPool {
-    pub fn new<S: Sampler + 'static, L: RateLimiter + 'static>(
-        store: Arc<Store<S, L>>,
+    pub fn new(
+        store: Arc<Store>,
         num_drainers: usize,
         producer_queue_size: usize,
         metrics: Arc<Metrics>,
@@ -243,9 +232,9 @@ impl DrainerPool {
 
 /// Drain every transport queue once and hand the popped batch to the store.
 /// Returns whether any work was done. Public so tests can drive it directly.
-pub async fn drain_round<S: Sampler, L: RateLimiter>(
+pub async fn drain_round(
     transports: &[TransportHandle],
-    store: &Arc<Store<S, L>>,
+    store: &Arc<Store>,
     metrics: &crate::metrics::DrainerMetrics,
     round_counter: usize,
 ) -> bool {
@@ -303,7 +292,7 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
         }
     }
     let slices: Vec<&[u8]> = batch.iter().map(|e| e.data.as_slice()).collect();
-    if S::HAS_PRIORITIES {
+    if store.has_priorities() {
         let priorities: Vec<Option<f64>> = batch.iter().map(|e| e.priority).collect();
         store.insert(&slices, Some(&priorities), Some(metrics)).await;
     } else {
@@ -316,8 +305,8 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
     true
 }
 
-async fn drainer_task<S: Sampler, L: RateLimiter>(
-    store: Arc<Store<S, L>>,
+async fn drainer_task(
+    store: Arc<Store>,
     mut transport_rx: mpsc::UnboundedReceiver<TransportHandle>,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,

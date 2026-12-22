@@ -191,21 +191,21 @@ async fn handle_connection(
             Err(e) => return Err(e.into()),
         }
 
-        if has_priority {
+        let priority = if has_priority {
             let mut prio_bytes = [0u8; 8];
             stream.read_exact(&mut prio_bytes).await?;
             let p = f64::from_le_bytes(prio_bytes);
-            let priority = if p.is_nan() {
+            if p.is_nan() {
                 None
             } else if !p.is_finite() || p < 0.0 {
                 return Err(format!("invalid wire priority: {p}").into());
             } else {
                 Some(p)
-            };
-            sender.push_with_priority(buf, priority).await;
+            }
         } else {
-            sender.push(buf).await;
-        }
+            None
+        };
+        sender.push(buf, priority).await;
 
         // Send 1-byte ack
         stream.write_all(&[0x01]).await?;

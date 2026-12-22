@@ -1,8 +1,13 @@
 # In-process use
 
-When the producer and consumer live in the same Python process (unit tests,
-microbenchmarks, single-process notebooks), omit `transport=` and call
-`server.submit()` directly:
+When the producer and consumer live in the same Python process (no
+distributed rollouts on separate machines), the network transport can be
+skipped entirely. This is the right shape for unit tests, microbenchmarks,
+single-process notebooks, and anything else where the "rollout worker"
+and the "learner" are the same Python interpreter.
+
+Omit `transport=` when constructing the `Server` and call `submit()`
+directly:
 
 ```python
 import numpy as np
@@ -15,52 +20,35 @@ for i in range(64):
     server.submit({"obs": np.full((4,), i, dtype=np.float32)})
 
 sample = server.sample()
-assert sample is not None
 assert sample.batch["obs"].shape == (32, 4)
 ```
 
-## Using priorities in-process
-
-With `sampler=Prioritised(...)`, pass optional initial priorities to `submit()`
-and feed updated priorities back with `update_priorities()`:
-
-```python
-from echo import Prioritised, Server
-
-server = Server(
-    example,
-    batch_size=32,
-    capacity=1024,
-    sampler=Prioritised(priority_exponent=0.6, seed=0),
-)
-
-for i in range(64):
-    server.submit({"obs": np.full((4,), i, dtype=np.float32)}, priority=float(i + 1))
-
-sample = server.sample()
-assert sample is not None
-server.update_priorities(sample.info.keys, np.ones(32, dtype=np.float64))
-```
-
-Passing a non-`None` priority to `Fifo` or `Uniform` raises `ValueError`.
-Calling `update_priorities()` on a non-`Prioritised` server raises
-`RuntimeError`.
-
 ## What this skips
 
-When you omit `transport=`, `Server` does **not** spin up:
+When you omit `transport=`, the `Server` does **not** spin up:
 
-- The TCP accept loop and worker threads.
+- The TCP accept loop and worker threads (or any custom transport).
 - The drainer pool.
 - The per-connection SPSC queues.
 
-Instead, `submit()` flattens the pytree, validates leaf lengths, releases the
-GIL, and calls `StoreOps::submit` (which drives `Store::insert` via a minimal
-parking `block_on` helper), parking on `space_available` while `write_limit` or
-a `RateLimiter` blocks (returning immediately on `close()`).
+Instead, `submit()` flattens the pytree, concatenates leaves to bytes, releases
+the GIL, and calls `Store::insert` (via a small parking `block_on` helper in
+`src/py_bindings/mod.rs`), parking on `space_available` while the ring or rate
+limiter blocks. With `Prioritised`, pass `priority=...` to `submit()` and
+update priorities with `server.update_priorities(keys, priorities)`.
+
+## When to use it
+
+- **Unit tests** that want to drive the pytree shape and the sampler logic
+  without touching sockets.
+- **Microbenchmarks** that want to measure the ring/sampler in isolation.
+- **Single-process notebooks** where there are no rollout workers.
 
 ## What you lose
 
 Samples submitted via `submit()` are not counted in `samples_inserted_total`;
-that counter tracks samples moved by the drainer pool. `store_size` and
-`notify_count` still update normally.
+that counter only tracks samples moved by the drainer. Most other metrics
+(`store_size`, `notify_count`) are still updated by the commit path, so they
+work the same way.
+
+If you want network-style backpressure metrics, you need a transport.

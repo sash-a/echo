@@ -4,47 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossbeam_utils::CachePadded;
 
-/// Policy governing how far inserts and samples may run relative to each other.
-pub trait RateLimiter: Send + Sync {
-    /// True when `can_sample` is always true, letting `Store` skip `live_size`
-    /// and `committed.head()` loads on the consumer path.
-    const IS_UNCONSTRAINED: bool = false;
-
-    /// Maximum number of slots a producer may claim given the current `claimed` cursor.
-    fn insert_allowance(&self, claimed: usize) -> usize;
-
-    /// Whether sampling is allowed given `live_size` and `committed_head`.
-    fn can_sample(&self, live_size: usize, committed_head: usize) -> bool;
-
-    /// Record that `count` samples were drawn; return `true` to wake blocked producers.
-    fn on_sample(&self, count: usize) -> bool;
-}
-
-/// Zero-sized rate limiter that imposes no constraints on inserts or samples.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Unconstrained;
-
-impl RateLimiter for Unconstrained {
-    const IS_UNCONSTRAINED: bool = true;
-
-    #[inline(always)]
-    fn insert_allowance(&self, _claimed: usize) -> usize {
-        usize::MAX
-    }
-
-    #[inline(always)]
-    fn can_sample(&self, _live_size: usize, _committed_head: usize) -> bool {
-        true
-    }
-
-    #[inline(always)]
-    fn on_sample(&self, _count: usize) -> bool {
-        false
-    }
-}
-
 /// Atomic rate limiter backing both `MinSize` and `SampleToInsertRatio`.
-pub struct RatioLimiter {
+pub struct RateLimiter {
     samples_per_insert: f64,
     min_size_to_sample: usize,
     min_diff: f64,
@@ -52,7 +13,7 @@ pub struct RatioLimiter {
     samples: CachePadded<AtomicUsize>,
 }
 
-impl RatioLimiter {
+impl RateLimiter {
     /// Gate sampling until at least `min_size_to_sample` live slots exist.
     pub fn min_size(min_size_to_sample: usize) -> Self {
         Self {
@@ -94,11 +55,10 @@ impl RatioLimiter {
             samples: CachePadded::new(AtomicUsize::new(0)),
         }
     }
-}
 
-impl RateLimiter for RatioLimiter {
+    /// Maximum number of slots a producer may claim given the current `claimed` cursor.
     #[inline]
-    fn insert_allowance(&self, claimed: usize) -> usize {
+    pub fn insert_allowance(&self, claimed: usize) -> usize {
         if self.max_diff.is_infinite() {
             return usize::MAX;
         }
@@ -122,8 +82,9 @@ impl RateLimiter for RatioLimiter {
         max_inserts.saturating_sub(claimed)
     }
 
+    /// Whether sampling is allowed given `live_size` and `committed_head`.
     #[inline]
-    fn can_sample(&self, live_size: usize, committed_head: usize) -> bool {
+    pub fn can_sample(&self, live_size: usize, committed_head: usize) -> bool {
         if live_size < self.min_size_to_sample {
             return false;
         }
@@ -134,8 +95,9 @@ impl RateLimiter for RatioLimiter {
         (committed_head as f64) * self.samples_per_insert - (samples as f64) >= self.min_diff
     }
 
+    /// Record that `count` samples were drawn; return `true` to wake blocked producers.
     #[inline]
-    fn on_sample(&self, count: usize) -> bool {
+    pub fn on_sample(&self, count: usize) -> bool {
         if self.max_diff.is_infinite() {
             return false;
         }
