@@ -23,6 +23,8 @@ use crossbeam::queue::ArrayQueue;
 use tokio::sync::{mpsc, Notify};
 
 use crate::metrics::Metrics;
+use crate::rate_limiter::RateLimiter;
+use crate::sampler::Sampler;
 use crate::store::Store;
 
 /// Raw sample bytes (concatenated arrays in pytree order).
@@ -135,8 +137,8 @@ pub struct DrainerPool {
 }
 
 impl DrainerPool {
-    pub fn new(
-        store: Arc<Store>,
+    pub fn new<S: Sampler + 'static, L: RateLimiter + 'static>(
+        store: Arc<Store<S, L>>,
         num_drainers: usize,
         producer_queue_size: usize,
         metrics: Arc<Metrics>,
@@ -232,9 +234,9 @@ impl DrainerPool {
 
 /// Drain every transport queue once and hand the popped batch to the store.
 /// Returns whether any work was done. Public so tests can drive it directly.
-pub async fn drain_round(
+pub async fn drain_round<S: Sampler, L: RateLimiter>(
     transports: &[TransportHandle],
-    store: &Arc<Store>,
+    store: &Arc<Store<S, L>>,
     metrics: &crate::metrics::DrainerMetrics,
     round_counter: usize,
 ) -> bool {
@@ -292,7 +294,7 @@ pub async fn drain_round(
         }
     }
     let slices: Vec<&[u8]> = batch.iter().map(|e| e.data.as_slice()).collect();
-    if store.has_priorities() {
+    if S::HAS_PRIORITIES {
         let priorities: Vec<Option<f64>> = batch.iter().map(|e| e.priority).collect();
         store.insert(&slices, Some(&priorities), Some(metrics)).await;
     } else {
@@ -305,8 +307,8 @@ pub async fn drain_round(
     true
 }
 
-async fn drainer_task(
-    store: Arc<Store>,
+async fn drainer_task<S: Sampler, L: RateLimiter>(
+    store: Arc<Store<S, L>>,
     mut transport_rx: mpsc::UnboundedReceiver<TransportHandle>,
     wake: Arc<Notify>,
     shutdown: Arc<AtomicBool>,

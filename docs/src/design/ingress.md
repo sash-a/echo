@@ -109,7 +109,7 @@ with this connection's producer.
    rest of phase 1 to finish.
 2. **One `store.insert` for everything.** All popped samples for
    the round go into one call (passing optional priorities when
-   `store.has_priorities()` is true). `Claimed::try_claim` caps each
+   `S::HAS_PRIORITIES` is true). `Claimed::try_claim` caps each
    reservation at the chunk boundary.
 
 `drain_round` returns `did_work`. When `false`, the drainer parks on its

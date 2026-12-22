@@ -3,7 +3,7 @@
 `src/sampler/` defines the `Sampler` trait (`mod.rs`) with one file per
 implementation (`fifo.rs`, `uniform.rs`, `prioritised.rs`). Supporting pieces
 live in `src/staging.rs` (`PingPongStaging`), `src/sum_tree.rs` (`SumTree`),
-and `src/rate_limiter.rs` (`RateLimiter`).
+and `src/rate_limiter.rs` (`RateLimiter`, `Unconstrained`, `RatioLimiter`).
 
 All `Sampler` and `RateLimiter` implementations are non-blocking atomic or
 consumer-owned state machines: they never lock, never park, and never re-enter
@@ -13,7 +13,7 @@ consumer-owned state machines: they never lock, never park, and never re-enter
 
 ```rust
 pub trait Sampler: Send + Sync {
-    fn has_priorities(&self) -> bool { false }
+    const HAS_PRIORITIES: bool = false;
     fn chunk_size(&self) -> usize;
     fn headroom(&self) -> usize;
     fn write_initial_priority(&self, _slot: usize, _priority: Option<f64>) {}
@@ -27,8 +27,8 @@ pub trait Sampler: Send + Sync {
 }
 ```
 
-`Store` caches `has_priorities` at construction so `Fifo` and `Uniform` skip
-priority writes on the insert path.
+`HAS_PRIORITIES` lets `Store` and `ingress` eliminate priority writes and
+vectors at compile time for `Fifo` and `Uniform`.
 
 ## Consumer-advanced `Write Limit` and safe window
 
@@ -123,14 +123,19 @@ contiguous `Vec<u8>` allocations of `batch_size * slot_bytes[a]` bytes
 
 ## `RateLimiter` (`src/rate_limiter.rs`) {#rate-limiter}
 
-`RateLimiter` is a single concrete struct stored as `Option<RateLimiter>` on
-`Store` (`None` means unconstrained):
+```rust
+pub trait RateLimiter: Send + Sync {
+    fn insert_allowance(&self, claimed: usize) -> usize;
+    fn can_sample(&self, live_size: usize, committed_head: usize) -> bool;
+    fn on_sample(&self, count: usize) -> bool;
+}
+```
 
-- `RateLimiter::min_size(min_size_to_sample)`: sets `min_diff = -inf`,
-  `max_diff = +inf`.
-- `RateLimiter::sample_to_insert_ratio(samples_per_insert, min_size_to_sample, error_buffer)`:
-  enforces `min_diff <= inserts * samples_per_insert - samples <= max_diff`
-  around `center = min_size_to_sample * samples_per_insert`. Tracks cumulative
+- **`Unconstrained`**: zero-sized type returning `usize::MAX`, `true`, `false`
+  so `Store` and `Claimed` call the trait directly with zero wrapper helpers.
+- **`RatioLimiter`**: backs both `MinSize` (`min_diff = -inf`, `max_diff = +inf`)
+  and `SampleToInsertRatio` (`min_diff <= inserts * samples_per_insert - samples <= max_diff`
+  around `center = min_size_to_sample * samples_per_insert`). Tracks cumulative
   `samples: CachePadded<AtomicUsize>` with `SeqCst` paired against
   `Store::producer_waiters`, and `insert_allowance` steps down by one `f64` ULP
   if rounding would overshoot `max_diff`.

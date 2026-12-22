@@ -53,16 +53,16 @@ client.send(pytree)
 |---|---|
 | [`transport/`](transport.md) | Accept connections, push raw bytes into per-connection SPSC queues. |
 | [`ingress.rs`](ingress.md) | Drainer pool. Owns the SPSC queues, drains them, calls `store.insert`. |
-| [`store.rs`](store.md) | Owns the ring buffer, `Claimed`/`Committed`, sampler, and optional rate limiter. |
+| [`store.rs`](store.md) | Monomorphised `Store<S, L>` owning the ring buffer, `Claimed`/`Committed`, sampler, and rate limiter. |
 | [`insert.rs`](store.md#claimed-and-committed) | `Claimed` and `Committed` atomic cursors and chunk counters. |
 | [`ring_buf.rs`](ring-buffer.md) | Raw pre-allocated buffer with `UnsafeCell` interior mutability; no synchronisation of its own. |
 | [`sampler/`](sampler.md) | `Sampler` trait (`mod.rs`) plus `fifo.rs`, `uniform.rs`, and `prioritised.rs`. |
 | `staging.rs` | Ping-pong staging buffers for `Uniform` and `Prioritised`. |
 | `sum_tree.rs` | Consumer-owned `f64` sum tree for `Prioritised`. |
-| `rate_limiter.rs` | Atomic `RateLimiter` for `MinSize` and `SampleToInsertRatio`. |
+| `rate_limiter.rs` | `RateLimiter` trait plus `Unconstrained` (ZST) and `RatioLimiter` for `MinSize` / `SampleToInsertRatio`. |
 | [`host_pinning/`](host-pinning.md) | Optional CUDA page-locking of the sampler's DMA source buffers. Off by default; resolves the runtime by `dlopen`, so no build-time CUDA dependency. |
 | `metrics.rs` | Per-drainer counters + optional hdrhistograms. See [Reading metrics](../guides/metrics.md). |
-| `py_bindings/` | PyO3 layer (`mod.rs` and `config.rs`). Constructs the `Store`, picks the transport, releases the GIL during `sample()` and `submit()`. |
+| `py_bindings/` | PyO3 layer (`mod.rs` and `config.rs`). Builds `Store<S, L>`, erases it behind private `StoreOps`, picks the transport, releases the GIL during `sample()` and `submit()`. |
 | `array_spec.rs` | Tiny value type: shape + dtype size per leaf. |
 
 ## Key design choices

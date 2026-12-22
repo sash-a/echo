@@ -14,10 +14,8 @@ use crate::store::ConsumerView;
 /// Strategy owning readiness, batch selection, write-limit advancement, and
 /// any staging buffers. Implementations must stay non-blocking.
 pub trait Sampler: Send + Sync {
-    /// Whether this sampler accepts per-sample priorities.
-    fn has_priorities(&self) -> bool {
-        false
-    }
+    /// Compile-time flag so non-prioritised stores skip priority handling.
+    const HAS_PRIORITIES: bool = false;
 
     /// Number of slots per claim/commit chunk.
     fn chunk_size(&self) -> usize;

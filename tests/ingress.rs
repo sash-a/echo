@@ -16,6 +16,7 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{DrainerPool, TransportQueueItem};
 use echo::metrics::Metrics;
+use echo::rate_limiter::Unconstrained;
 use echo::sampler::Fifo;
 use echo::store::{ConsumerView, Store};
 
@@ -23,15 +24,15 @@ fn make_store(
     batch_size: usize,
     num_batches: usize,
     elem_bytes: usize,
-) -> Arc<Store> {
+) -> Arc<Store<Fifo, Unconstrained>> {
     let specs = vec![ArraySpec::new(vec![elem_bytes], 1)];
     let capacity = batch_size * num_batches;
     Arc::new(Store::new(
         specs,
         batch_size,
         capacity,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         None,
     ))
 }
@@ -42,7 +43,7 @@ fn read_view(view: &ConsumerView) -> Vec<u8> {
 }
 
 async fn wait_for_batch(
-    store: &Store,
+    store: &Store<Fifo, Unconstrained>,
     deadline: Duration,
 ) -> Option<ConsumerView> {
     let start = Instant::now();

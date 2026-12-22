@@ -1,10 +1,15 @@
 # Store
 
-`src/store.rs` coordinates the replay buffer. `Store` owns the pre-allocated
-[`RingBuffer`](ring-buffer.md), [`Claimed` and `Committed`](#claimed-and-committed) from
-`src/insert.rs`, a boxed [`Sampler`](sampler.md), an optional
-[`RateLimiter`](sampler.md#rate-limiter), and the consumer/producer park-wake
-primitives.
+`src/store.rs` coordinates the replay buffer. `Store<S: Sampler, L: RateLimiter>`
+owns the pre-allocated [`RingBuffer`](ring-buffer.md), [`Claimed` and
+`Committed`](#claimed-and-committed) from `src/insert.rs`, the
+[`Sampler`](sampler.md), the [`RateLimiter`](sampler.md#rate-limiter), and the
+consumer/producer park-wake primitives.
+
+`Store` is monomorphised across the `Sampler` × `RateLimiter` combinations so
+the hot path has no dynamic dispatch; `src/py_bindings/mod.rs` erases
+`Arc<Store<S, L>>` once behind a private `StoreOps` trait because PyO3
+`#[pyclass]` cannot be generic.
 
 ## Sizing & headroom
 
@@ -41,8 +46,8 @@ Every `Sampler` shares one claim loop (`Claimed::try_claim(want, rate_limiter, m
 
 1. Load `claimed` (`Relaxed`) and `write_limit` (`Acquire`).
 2. If `claimed >= write_limit`, return `None`.
-3. Recompute `max_allowance` from `rate_limiter.insert_allowance(claimed)` on
-   every CAS attempt (or `usize::MAX` when `rate_limiter` is `None`).
+3. Recompute `rate_limiter.insert_allowance(claimed)` on every CAS attempt
+   (compiles to `usize::MAX` for `Unconstrained`).
 4. Cap `n = want.min(write_limit - claimed).min(in_chunk).min(max_allowance)`
    where `in_chunk = chunk_size - (claimed % chunk_size)`.
 5. CAS `claimed -> claimed + n`. On failure, record `cas_failure` (detailed
@@ -81,7 +86,7 @@ helper in `src/py_bindings/mod.rs`):
 
 1. **Claim.** Call `claimed.try_claim(samples.len() - done, rate_limiter, metrics)`.
 2. **Write.** Copy each array slice into `ring.slot_mut(slot, j)`. When
-   `self.has_priorities`, also call `sampler.write_initial_priority(slot, p)`
+   `S::HAS_PRIORITIES`, also call `sampler.write_initial_priority(slot, p)`
    while holding the uncommitted `Chunk`.
 3. **Commit.** Call `committed.commit(start, n)`. If `committed_head` advances
    and `is_sample_ready()` is true, notify the consumer.

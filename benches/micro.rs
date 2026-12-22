@@ -22,6 +22,7 @@ use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, TransportHandle, TransportQueueItem};
 use echo::insert::{Claimed, Committed};
 use echo::metrics::Metrics;
+use echo::rate_limiter::Unconstrained;
 use echo::ring_buf::RingBuffer;
 use echo::sampler::{Fifo, Sampler};
 use echo::store::Store;
@@ -126,13 +127,13 @@ fn make_store(
     batch_size: usize,
     num_buffers: usize,
     metrics: &Arc<Metrics>,
-) -> Arc<Store> {
+) -> Arc<Store<Fifo, Unconstrained>> {
     Arc::new(Store::new(
         specs,
         batch_size,
         batch_size * num_buffers,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         Some(metrics.clone()),
     ))
 }

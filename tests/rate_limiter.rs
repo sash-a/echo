@@ -3,16 +3,16 @@ use std::thread;
 use std::time::Duration;
 
 use echo::array_spec::ArraySpec;
-use echo::rate_limiter::RateLimiter;
+use echo::rate_limiter::{RateLimiter, RatioLimiter};
 use echo::sampler::{default_headroom, Fifo, Uniform};
 use echo::store::Store;
 
-fn make_uniform_store(
+fn make_uniform_store<L: RateLimiter>(
     capacity: usize,
     batch_size: usize,
     chunk_size: usize,
-    rate_limiter: RateLimiter,
-) -> Store {
+    rate_limiter: L,
+) -> Store<Uniform, L> {
     let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
     let specs = vec![ArraySpec::new(vec![4], 1)];
     let sampler = Uniform::new(
@@ -24,12 +24,12 @@ fn make_uniform_store(
         true,
         Some(42),
     );
-    Store::new(specs, batch_size, capacity, Box::new(sampler), Some(rate_limiter), None)
+    Store::new(specs, batch_size, capacity, sampler, rate_limiter, None)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_min_size_gates_sampling_and_never_blocks_inserts() {
-    let rl = RateLimiter::min_size(8);
+    let rl = RatioLimiter::min_size(8);
     assert_eq!(rl.insert_allowance(0), usize::MAX);
     assert_eq!(rl.insert_allowance(1_000_000), usize::MAX);
     assert!(!rl.can_sample(7, 7));
@@ -51,7 +51,7 @@ async fn test_min_size_gates_sampling_and_never_blocks_inserts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_min_size_wakes_blocked_consumer_when_threshold_crossed() {
-    let store = Arc::new(make_uniform_store(16, 4, 4, RateLimiter::min_size(8)));
+    let store = Arc::new(make_uniform_store(16, 4, 4, RatioLimiter::min_size(8)));
     for i in 0u32..4 {
         store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
@@ -75,8 +75,8 @@ async fn test_min_size_on_fifo_and_shutdown_unblocks() {
         specs,
         4,
         12,
-        Box::new(Fifo::new(4)),
-        Some(RateLimiter::min_size(8)),
+        Fifo::new(4),
+        RatioLimiter::min_size(8),
         None,
     ));
 
@@ -98,13 +98,13 @@ async fn test_min_size_on_fifo_and_shutdown_unblocks() {
 fn test_sample_to_insert_ratio_bounds_and_fp_rounding() {
     // center = 0.0, error_buffer = 0.3 => max_diff = 0.3.
     // In IEEE-754, 3.0 * 0.1 > 0.3, so max_inserts must step back to 2.
-    let rl = RateLimiter::sample_to_insert_ratio(0.1, 0, 0.3);
+    let rl = RatioLimiter::sample_to_insert_ratio(0.1, 0, 0.3);
     assert_eq!(rl.insert_allowance(0), 2);
     assert_eq!(rl.insert_allowance(2), 0);
     assert_eq!(rl.insert_allowance(5), 0);
 
     // center = 10 * 0.1 = 1.0, error_buffer = 0.3 => min_diff = 0.7, max_diff = 1.3.
-    let rl2 = RateLimiter::sample_to_insert_ratio(0.1, 10, 0.3);
+    let rl2 = RatioLimiter::sample_to_insert_ratio(0.1, 10, 0.3);
     assert!(!rl2.can_sample(10, 6));
     assert!(rl2.can_sample(10, 7));
 
@@ -123,7 +123,7 @@ fn test_sample_to_insert_ratio_bounds_and_fp_rounding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectionally() {
     // spi = 1.0, min_size = 8, error_buffer = 4.0 => min_diff = 4.0, max_diff = 12.0.
-    let rl = RateLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
+    let rl = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store = Arc::new(make_uniform_store(24, 4, 4, rl));
 
     // Actors can insert up to max_diff = 12 before being blocked (well below capacity 24).
@@ -163,7 +163,7 @@ async fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectional
 async fn test_concurrent_insert_batch_never_overshoots_max_diff() {
     // spi = 1.0, min_size = 8, error_buffer = 4.0 => max_diff = 12.0.
     // Ring capacity is 32 so only RateLimiter caps inserts at 12.
-    let rl = RateLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
+    let rl = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store = Arc::new(make_uniform_store(32, 4, 4, rl));
 
     let mut handles = Vec::new();
@@ -189,7 +189,7 @@ async fn test_concurrent_insert_batch_never_overshoots_max_diff() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_sample_to_insert_ratio_shutdown_unblocks_producer_and_consumer() {
-    let rl = RateLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
+    let rl = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store = Arc::new(make_uniform_store(24, 4, 4, rl));
 
     // Fill to max_diff = 12.
@@ -209,7 +209,7 @@ async fn test_sample_to_insert_ratio_shutdown_unblocks_producer_and_consumer() {
     producer.await.unwrap();
 
     // Now test consumer blocked below min_diff.
-    let rl2 = RateLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
+    let rl2 = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store2 = Arc::new(make_uniform_store(24, 4, 4, rl2));
     for i in 0u32..8 {
         store2.insert(&[&i.to_le_bytes()[..]], None, None).await;

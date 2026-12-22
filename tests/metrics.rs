@@ -5,6 +5,7 @@ use crossbeam::queue::ArrayQueue;
 use echo::array_spec::ArraySpec;
 use echo::ingress::{drain_round, DrainerPool, TransportHandle, TransportQueueItem};
 use echo::metrics::Metrics;
+use echo::rate_limiter::Unconstrained;
 use echo::sampler::Fifo;
 use echo::store::Store;
 use tokio::sync::Notify;
@@ -19,7 +20,7 @@ fn make_transport(capacity: usize) -> (TransportHandle, Arc<ArrayQueue<Vec<u8>>>
     (handle, free_pool)
 }
 
-fn make_store() -> Arc<Store> {
+fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
     let specs = vec![ArraySpec::new(vec![2], 1)];
     let batch_size = 4;
     let num_batches = 4;
@@ -28,8 +29,8 @@ fn make_store() -> Arc<Store> {
         specs,
         batch_size,
         capacity,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         None,
     ))
 }
@@ -181,8 +182,8 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
         specs,
         batch_size,
         capacity,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         Some(metrics.clone()),
     ));
 

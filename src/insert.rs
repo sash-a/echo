@@ -34,38 +34,25 @@ impl Claimed {
 
     /// Claim up to `want` contiguous slots within the current chunk, write limit,
     /// and rate limiter allowance. Returns `(start_pos, count)` or `None` if blocked.
-    pub fn try_claim(
+    pub fn try_claim<L: RateLimiter>(
         &self,
         want: usize,
-        rate_limiter: Option<&RateLimiter>,
+        rate_limiter: &L,
         metrics: Option<&DrainerMetrics>,
     ) -> Option<(usize, usize)> {
         let mut retries = 0u64;
         loop {
             let claimed = self.claimed.load(Ordering::Relaxed);
             let write_limit = self.write_limit.load(Ordering::Acquire);
-            if claimed >= write_limit {
-                if let Some(m) = metrics {
-                    m.record_reservation_retries(retries);
-                }
-                return None;
-            }
-            // Recompute allowance per CAS attempt so concurrent callers never overshoot.
-            let max_allowance = match rate_limiter {
-                None => usize::MAX,
-                Some(rl) => rl.insert_allowance(claimed),
+            let n = if claimed >= write_limit {
+                0
+            } else {
+                // Recompute allowance per CAS attempt so concurrent callers never overshoot.
+                let in_chunk = self.chunk_size - (claimed % self.chunk_size);
+                want.min(write_limit - claimed)
+                    .min(in_chunk)
+                    .min(rate_limiter.insert_allowance(claimed))
             };
-            if max_allowance == 0 {
-                if let Some(m) = metrics {
-                    m.record_reservation_retries(retries);
-                }
-                return None;
-            }
-            let in_chunk = self.chunk_size - (claimed % self.chunk_size);
-            let n = want
-                .min(write_limit - claimed)
-                .min(in_chunk)
-                .min(max_allowance);
             if n == 0 {
                 if let Some(m) = metrics {
                     m.record_reservation_retries(retries);
@@ -92,10 +79,10 @@ impl Claimed {
 
     /// SeqCst check paired with `WaiterGuard::enter` and `maybe_wake_producers`.
     #[inline]
-    pub(crate) fn has_space(&self, rate_limiter: Option<&RateLimiter>) -> bool {
+    pub(crate) fn has_space<L: RateLimiter>(&self, rate_limiter: &L) -> bool {
         let claimed = self.claimed.load(Ordering::SeqCst);
         let write_limit = self.write_limit.load(Ordering::SeqCst);
-        claimed < write_limit && rate_limiter.is_none_or(|rl| rl.insert_allowance(claimed) > 0)
+        claimed < write_limit && rate_limiter.insert_allowance(claimed) > 0
     }
 
     #[inline]

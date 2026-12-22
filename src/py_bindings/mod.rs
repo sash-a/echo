@@ -24,18 +24,152 @@ use pyo3::types::PyFloat;
 use crate::array_spec::ArraySpec;
 use crate::ingress::DrainerPool;
 use crate::metrics::Metrics;
+use crate::rate_limiter::{RateLimiter, RatioLimiter, Unconstrained};
 use crate::sampler::{Fifo, Prioritised, Sampler, Uniform};
-use crate::store::Store;
+use crate::store::{ConsumerView, Store};
 use crate::transport::{self, TcpTransport};
 
 use config::{build_rate_limiter, resolve_headroom};
+
+/// Type-erasure seam because PyO3 `#[pyclass]` cannot be generic over `<S, L>`.
+trait StoreOps: Send + Sync {
+    fn size(&self) -> usize;
+    fn has_priorities(&self) -> bool;
+    fn slot_bytes(&self) -> &[usize];
+    fn sample(&self) -> Option<ConsumerView>;
+    fn submit(&self, sample: &[u8], priority: Option<f64>);
+    fn update_priorities(&self, keys: Vec<u64>, priorities: Vec<f64>) -> Result<(), &'static str>;
+    fn shutdown(&self);
+}
+
+impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
+    fn size(&self) -> usize {
+        Store::size(self)
+    }
+
+    fn has_priorities(&self) -> bool {
+        S::HAS_PRIORITIES
+    }
+
+    fn slot_bytes(&self) -> &[usize] {
+        Store::slot_bytes(self)
+    }
+
+    fn sample(&self) -> Option<ConsumerView> {
+        Store::sample(self)
+    }
+
+    fn submit(&self, sample: &[u8], priority: Option<f64>) {
+        let prios = S::HAS_PRIORITIES.then_some([priority]);
+        block_on(Store::insert(
+            self,
+            &[sample],
+            prios.as_ref().map(|p| p.as_slice()),
+            None,
+        ));
+    }
+
+    fn update_priorities(&self, keys: Vec<u64>, priorities: Vec<f64>) -> Result<(), &'static str> {
+        Store::update_priorities(self, keys, priorities)
+    }
+
+    fn shutdown(&self) {
+        Store::shutdown(self);
+    }
+}
+
+struct ServerOpts<'a, 'py> {
+    specs: Vec<ArraySpec>,
+    transport_specs: Vec<ArraySpec>,
+    batch_size: usize,
+    capacity: usize,
+    transport: Option<&'a Bound<'py, PyAny>>,
+    num_drainers: usize,
+    producer_queue_size: usize,
+    pin_host_memory: bool,
+    metrics: Arc<Metrics>,
+}
+
+fn build_for_limiter<S: Sampler + 'static>(
+    py: Python<'_>,
+    opts: ServerOpts<'_, '_>,
+    sampler: S,
+    limiter: Option<RatioLimiter>,
+) -> PyResult<PyServer> {
+    match limiter {
+        None => finish_server(py, opts, sampler, Unconstrained),
+        Some(rl) => finish_server(py, opts, sampler, rl),
+    }
+}
+
+fn finish_server<S: Sampler + 'static, L: RateLimiter + 'static>(
+    py: Python<'_>,
+    opts: ServerOpts<'_, '_>,
+    sampler: S,
+    limiter: L,
+) -> PyResult<PyServer> {
+    let mut store = Store::new(
+        opts.specs,
+        opts.batch_size,
+        opts.capacity,
+        sampler,
+        limiter,
+        Some(opts.metrics.clone()),
+    );
+
+    // The guarantee: if this constructor returns, every DMA source buffer is
+    // registered. Anything short of that raises, so a workload can never be
+    // measured against a pinning path that silently did nothing.
+    if opts.pin_host_memory {
+        // Holding the GIL across a CUDA call would also let echo deadlock
+        // against a thread that holds a CUDA lock and wants the GIL.
+        let roots = cuda_vendor_roots(py);
+        py.detach(|| store.pin_host_memory(&roots))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    }
+    let store = Arc::new(store);
+
+    // Drainer pool + transport are only needed when there's a network
+    // transport; in-process submit() skips both and writes directly.
+    let (drainer_pool, boxed_transport) = match opts.transport {
+        Some(t) => {
+            let pool = Arc::new(DrainerPool::new(
+                store.clone(),
+                opts.num_drainers,
+                opts.producer_queue_size,
+                opts.metrics.clone(),
+            ));
+            let boxed: Box<dyn transport::Transport> = if let Ok(tcp) = t.cast::<PyTcpTransport>() {
+                let tcp = tcp.borrow();
+                Box::new(TcpTransport::new(
+                    tcp.num_threads,
+                    pool.clone(),
+                    opts.transport_specs,
+                    tcp.port,
+                    S::HAS_PRIORITIES,
+                ))
+            } else {
+                return Err(PyValueError::new_err("transport must be TcpTransport"));
+            };
+            (Some(pool), Some(boxed))
+        }
+        None => (None, None),
+    };
+
+    Ok(PyServer {
+        store,
+        drainer_pool,
+        transport: boxed_transport,
+        metrics: opts.metrics,
+    })
+}
 
 /// Return type of `_Server.sample()`: per-array uint8 views + a SampleInfo.
 type SampleOut<'py> = (Vec<Bound<'py, PyArray1<u8>>>, Py<PySampleInfo>);
 
 #[pyclass(name = "_Server")]
 pub struct PyServer {
-    store: Arc<Store>,
+    store: Arc<dyn StoreOps>,
     drainer_pool: Option<Arc<DrainerPool>>,
     transport: Option<Box<dyn transport::Transport>>,
     metrics: Arc<Metrics>,
@@ -137,12 +271,24 @@ impl PyServer {
         let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
         let transport_specs = specs.clone();
 
-        let boxed_sampler: Box<dyn Sampler> = match sampler {
+        let opts = ServerOpts {
+            specs,
+            transport_specs,
+            batch_size,
+            capacity,
+            transport,
+            num_drainers,
+            producer_queue_size,
+            pin_host_memory,
+            metrics: Metrics::new(num_drainers),
+        };
+
+        match sampler {
             Some(s) if s.cast::<PyUniform>().is_ok() => {
                 let u = s.cast::<PyUniform>()?.borrow();
                 let headroom =
                     resolve_headroom(capacity, write_headroom, chunk_size, batch_size, ratio_spi)?;
-                Box::new(Uniform::new(
+                let uniform = Uniform::new(
                     slot_bytes,
                     batch_size,
                     capacity,
@@ -150,13 +296,14 @@ impl PyServer {
                     headroom,
                     u.sort_indices,
                     u.seed,
-                ))
+                );
+                build_for_limiter(py, opts, uniform, limiter)
             }
             Some(s) if s.cast::<PyPrioritised>().is_ok() => {
                 let p = s.cast::<PyPrioritised>()?.borrow();
                 let headroom =
                     resolve_headroom(capacity, write_headroom, chunk_size, batch_size, ratio_spi)?;
-                Box::new(Prioritised::new(
+                let prioritised = Prioritised::new(
                     slot_bytes,
                     batch_size,
                     capacity,
@@ -165,7 +312,8 @@ impl PyServer {
                     p.priority_exponent,
                     p.sort_indices,
                     p.seed,
-                ))
+                );
+                build_for_limiter(py, opts, prioritised, limiter)
             }
             _ => {
                 if chunk_size != batch_size {
@@ -178,66 +326,9 @@ impl PyServer {
                         "write_headroom is not supported for Fifo",
                     ));
                 }
-                Box::new(Fifo::new(batch_size))
+                build_for_limiter(py, opts, Fifo::new(batch_size), limiter)
             }
-        };
-
-        let metrics = Metrics::new(num_drainers);
-        let mut store = Store::new(
-            specs,
-            batch_size,
-            capacity,
-            boxed_sampler,
-            limiter,
-            Some(metrics.clone()),
-        );
-
-        // The guarantee: if this constructor returns, every DMA source buffer is
-        // registered. Anything short of that raises, so a workload can never be
-        // measured against a pinning path that silently did nothing.
-        if pin_host_memory {
-            // Holding the GIL across a CUDA call would also let echo deadlock
-            // against a thread that holds a CUDA lock and wants the GIL.
-            let roots = cuda_vendor_roots(py);
-            py.detach(|| store.pin_host_memory(&roots))
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         }
-        let store = Arc::new(store);
-
-        // Drainer pool + transport are only needed when there's a network
-        // transport; in-process submit() skips both and writes directly.
-        let (drainer_pool, boxed_transport) = match transport {
-            Some(t) => {
-                let pool = Arc::new(DrainerPool::new(
-                    store.clone(),
-                    num_drainers,
-                    producer_queue_size,
-                    metrics.clone(),
-                ));
-                let boxed: Box<dyn transport::Transport> =
-                    if let Ok(tcp) = t.cast::<PyTcpTransport>() {
-                        let tcp = tcp.borrow();
-                        Box::new(TcpTransport::new(
-                            tcp.num_threads,
-                            pool.clone(),
-                            transport_specs,
-                            tcp.port,
-                            store.has_priorities(),
-                        ))
-                    } else {
-                        return Err(PyValueError::new_err("transport must be TcpTransport"));
-                    };
-                (Some(pool), Some(boxed))
-            }
-            None => (None, None),
-        };
-
-        Ok(PyServer {
-            store,
-            drainer_pool,
-            transport: boxed_transport,
-            metrics,
-        })
     }
 
     /// Start the transport (bind port, begin accepting connections).
@@ -361,8 +452,7 @@ impl PyServer {
                 }
                 buf
             };
-            let prios = store.has_priorities().then_some([priority]);
-            block_on(store.insert(&[payload.as_slice()], prios.as_ref().map(|p| p.as_slice()), None));
+            store.submit(&payload, priority);
         });
         Ok(())
     }

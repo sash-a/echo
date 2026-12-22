@@ -4,19 +4,19 @@ use std::time::Duration;
 
 use echo::array_spec::ArraySpec;
 use echo::metrics::Metrics;
-use echo::rate_limiter::RateLimiter;
+use echo::rate_limiter::{RatioLimiter, Unconstrained};
 use echo::sampler::{default_headroom, Fifo, Prioritised, Uniform};
 use echo::store::Store;
 
-fn make_store(batch_size: usize, num_batches: usize) -> Store {
+fn make_store(batch_size: usize, num_batches: usize) -> Store<Fifo, Unconstrained> {
     let specs = vec![ArraySpec::new(vec![2], 1)]; // 2 bytes per sample
     let capacity = batch_size * num_batches;
     Store::new(
         specs,
         batch_size,
         capacity,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         None,
     )
 }
@@ -46,8 +46,8 @@ async fn test_multi_array() {
         specs,
         2,
         capacity,
-        Box::new(Fifo::new(2)),
-        None,
+        Fifo::new(2),
+        Unconstrained,
         None,
     );
 
@@ -382,7 +382,7 @@ async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
     // then commit the 4th item so all 4 are sampled without replacement.
     let specs = vec![ArraySpec::new(vec![4], 1)];
     let sampler = Prioritised::new(vec![4], 4, 8, 2, 4, 1.0, false, Some(7));
-    let prio_store = Store::new(specs, 4, 8, Box::new(sampler), None, None);
+    let prio_store = Store::new(specs, 4, 8, sampler, Unconstrained, None);
     prio_store.insert(&[&10u32.to_le_bytes()[..]], Some(&[Some(3.0)]), None).await;
     prio_store
         .insert(
@@ -403,7 +403,7 @@ async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
     // Insert a 2-item batch into an empty chunk (n == 2, exercising i == 1).
     let specs2 = vec![ArraySpec::new(vec![4], 1)];
     let sampler2 = Prioritised::new(vec![4], 2, 4, 2, 2, 1.0, false, Some(11));
-    let prio_store2 = Store::new(specs2, 2, 4, Box::new(sampler2), None, None);
+    let prio_store2 = Store::new(specs2, 2, 4, sampler2, Unconstrained, None);
     prio_store2
         .insert(
             &[&50u32.to_le_bytes()[..], &60u32.to_le_bytes()[..]],
@@ -424,8 +424,8 @@ async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
 async fn test_submit_parks_on_rate_limiter_and_wakes_on_sample_or_shutdown() {
     let specs = vec![ArraySpec::new(vec![4], 1)];
     let sampler = Uniform::new(vec![4], 4, 16, 4, 4, true, Some(1));
-    let rl = RateLimiter::sample_to_insert_ratio(1.0, 4, 4.0); // max_diff = 8
-    let store = Arc::new(Store::new(specs, 4, 16, Box::new(sampler), Some(rl), None));
+    let rl = RatioLimiter::sample_to_insert_ratio(1.0, 4, 4.0); // max_diff = 8
+    let store = Arc::new(Store::new(specs, 4, 16, sampler, rl, None));
 
     for i in 0u32..8 {
         store.insert(&[&i.to_le_bytes()[..]], None, None).await;
@@ -462,7 +462,7 @@ fn make_uniform_store(
     batch_size: usize,
     chunk_size: usize,
     seed: Option<u64>,
-) -> Store {
+) -> Store<Uniform, Unconstrained> {
     let specs = vec![ArraySpec::new(vec![16], 1), ArraySpec::new(vec![8], 1)];
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let headroom = default_headroom(chunk_size, batch_size, None).unwrap();
@@ -475,7 +475,7 @@ fn make_uniform_store(
         false,
         seed,
     );
-    Store::new(specs, batch_size, capacity, Box::new(sampler), None, None)
+    Store::new(specs, batch_size, capacity, sampler, Unconstrained, None)
 }
 
 fn encode_tagged(seq: u64) -> ([u8; 16], [u8; 8]) {
@@ -668,7 +668,7 @@ async fn test_prioritised_multithreaded_stress_updates_wrap_and_shutdown() {
         false,
         Some(123),
     );
-    let store = Arc::new(Store::new(specs, batch_size, capacity, Box::new(sampler), None, None));
+    let store = Arc::new(Store::new(specs, batch_size, capacity, sampler, Unconstrained, None));
     assert!(store.has_priorities());
 
     let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));

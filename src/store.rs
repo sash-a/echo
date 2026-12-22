@@ -42,13 +42,12 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-pub struct Store {
+pub struct Store<S: Sampler, L: RateLimiter> {
     ring: RingBuffer,
     claimed: Claimed,
     committed: Committed,
-    sampler: Box<dyn Sampler>,
-    has_priorities: bool,
-    rate_limiter: Option<RateLimiter>,
+    sampler: S,
+    rate_limiter: L,
     specs: Vec<ArraySpec>,
     batch_size: usize,
     capacity: usize,
@@ -62,13 +61,13 @@ pub struct Store {
     shutdown: AtomicBool,
 }
 
-impl Store {
+impl<S: Sampler, L: RateLimiter> Store<S, L> {
     pub fn new(
         specs: Vec<ArraySpec>,
         batch_size: usize,
         capacity: usize,
-        sampler: Box<dyn Sampler>,
-        rate_limiter: Option<RateLimiter>,
+        sampler: S,
+        rate_limiter: L,
         metrics: Option<Arc<Metrics>>,
     ) -> Self {
         let chunk_size = sampler.chunk_size();
@@ -98,14 +97,12 @@ impl Store {
         let ring = RingBuffer::new(slot_bytes, ring_capacity);
         let claimed = Claimed::new(capacity, chunk_size, ring_capacity);
         let committed = Committed::new(chunk_size, ring_capacity);
-        let has_priorities = sampler.has_priorities();
 
         Self {
             ring,
             claimed,
             committed,
             sampler,
-            has_priorities,
             rate_limiter,
             specs,
             batch_size,
@@ -154,7 +151,7 @@ impl Store {
     }
 
     pub fn has_priorities(&self) -> bool {
-        self.has_priorities
+        S::HAS_PRIORITIES
     }
 
     pub fn update_priorities(
@@ -168,11 +165,7 @@ impl Store {
     #[inline]
     fn is_sample_ready(&self) -> bool {
         let live = self.sampler.live_size(&self.claimed, &self.committed);
-        live >= self.batch_size
-            && self
-                .rate_limiter
-                .as_ref()
-                .is_none_or(|rl| rl.can_sample(live, self.committed.head()))
+        live >= self.batch_size && self.rate_limiter.can_sample(live, self.committed.head())
     }
 
     #[inline]
@@ -192,7 +185,7 @@ impl Store {
         if self.shutdown.load(Ordering::SeqCst) {
             return false;
         }
-        if self.claimed.has_space(self.rate_limiter.as_ref()) {
+        if self.claimed.has_space(&self.rate_limiter) {
             return true;
         }
         notified.await;
@@ -204,11 +197,7 @@ impl Store {
         let (view, wake_producers) =
             self.sampler
                 .sample(&self.ring, &self.claimed, &self.committed);
-        let rate_wake = self
-            .rate_limiter
-            .as_ref()
-            .is_some_and(|rl| rl.on_sample(view.count));
-        if rate_wake || wake_producers {
+        if self.rate_limiter.on_sample(view.count) || wake_producers {
             self.maybe_wake_producers();
         }
         view
@@ -238,7 +227,7 @@ impl Store {
             }
             let Some((start, n)) =
                 self.claimed
-                    .try_claim(samples.len() - done, self.rate_limiter.as_ref(), metrics)
+                    .try_claim(samples.len() - done, &self.rate_limiter, metrics)
             else {
                 if !self.wait_for_space().await {
                     return;
@@ -269,7 +258,7 @@ impl Store {
                     offset += size;
                 }
             }
-            if self.has_priorities {
+            if S::HAS_PRIORITIES {
                 for i in 0..n {
                     let slot = (start + i) % ring_capacity;
                     self.sampler

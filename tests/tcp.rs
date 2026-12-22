@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use echo::array_spec::ArraySpec;
 use echo::ingress::DrainerPool;
 use echo::metrics::Metrics;
-use echo::sampler::{Fifo, Prioritised, Uniform};
+use echo::rate_limiter::Unconstrained;
+use echo::sampler::{Fifo, Prioritised, Sampler, Uniform};
 use echo::store::{ConsumerView, Store};
 use echo::transport::tcp::{encode_handshake, TcpTransport, PROTOCOL_MAGIC, PROTOCOL_VERSION};
 use echo::transport::Transport;
@@ -28,14 +29,14 @@ fn make_pool(
     specs: &[ArraySpec],
     batch_size: usize,
     num_batches: usize,
-) -> (Arc<Store>, Arc<DrainerPool>) {
+) -> (Arc<Store<Fifo, Unconstrained>>, Arc<DrainerPool>) {
     let capacity = batch_size * num_batches;
     let store = Arc::new(Store::new(
         specs.to_vec(),
         batch_size,
         capacity,
-        Box::new(Fifo::new(batch_size)),
-        None,
+        Fifo::new(batch_size),
+        Unconstrained,
         None,
     ));
     let metrics = Metrics::new(1);
@@ -48,15 +49,15 @@ fn make_prioritised_pool(
     batch_size: usize,
     capacity: usize,
     chunk_size: usize,
-) -> (Arc<Store>, Arc<DrainerPool>) {
+) -> (Arc<Store<Prioritised, Unconstrained>>, Arc<DrainerPool>) {
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let sampler = Prioritised::new(slot_bytes, batch_size, capacity, chunk_size, chunk_size, 1.0, false, Some(7));
     let store = Arc::new(Store::new(
         specs.to_vec(),
         batch_size,
         capacity,
-        Box::new(sampler),
-        None,
+        sampler,
+        Unconstrained,
         None,
     ));
     let metrics = Metrics::new(1);
@@ -69,15 +70,15 @@ fn make_uniform_pool(
     batch_size: usize,
     capacity: usize,
     chunk_size: usize,
-) -> (Arc<Store>, Arc<DrainerPool>) {
+) -> (Arc<Store<Uniform, Unconstrained>>, Arc<DrainerPool>) {
     let slot_bytes: Vec<usize> = specs.iter().map(ArraySpec::num_bytes).collect();
     let sampler = Uniform::new(slot_bytes, batch_size, capacity, chunk_size, chunk_size, false, Some(7));
     let store = Arc::new(Store::new(
         specs.to_vec(),
         batch_size,
         capacity,
-        Box::new(sampler),
-        None,
+        sampler,
+        Unconstrained,
         None,
     ));
     let metrics = Metrics::new(1);
@@ -104,8 +105,8 @@ async fn read_exact(stream: &mut TcpStream, n: usize) -> Vec<u8> {
     buf
 }
 
-async fn wait_for_batch(
-    store: &Store,
+async fn wait_for_batch<S: Sampler>(
+    store: &Store<S, Unconstrained>,
     deadline: Duration,
 ) -> Option<ConsumerView> {
     let start = Instant::now();

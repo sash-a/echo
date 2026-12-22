@@ -2,7 +2,7 @@ use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::rate_limiter::RateLimiter;
+use crate::rate_limiter::RatioLimiter;
 use crate::sampler::default_headroom;
 
 #[pyclass(name = "TcpTransport", frozen)]
@@ -257,7 +257,7 @@ pub(crate) fn build_rate_limiter(
     batch_size: usize,
     chunk_size: usize,
     capacity: usize,
-) -> PyResult<(Option<RateLimiter>, Option<f64>)> {
+) -> PyResult<(Option<RatioLimiter>, Option<f64>)> {
     let Some(rl) = rate_limiter else {
         return Ok((None, None));
     };
@@ -269,7 +269,7 @@ pub(crate) fn build_rate_limiter(
             chunk_size,
             capacity,
         )?;
-        return Ok((Some(RateLimiter::min_size(min_size)), None));
+        return Ok((Some(RatioLimiter::min_size(min_size)), None));
     }
     let r = rl.cast::<PySampleToInsertRatio>().map_err(|_| {
         PyValueError::new_err("rate_limiter must be MinSize or SampleToInsertRatio")
@@ -301,7 +301,7 @@ pub(crate) fn build_rate_limiter(
         ));
     }
     Ok((
-        Some(RateLimiter::sample_to_insert_ratio(
+        Some(RatioLimiter::sample_to_insert_ratio(
             r.samples_per_insert,
             min_size,
             r.error_buffer,

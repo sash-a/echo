@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use echo::insert::{Claimed, Committed};
-use echo::rate_limiter::RateLimiter;
+use echo::rate_limiter::{RateLimiter, RatioLimiter, Unconstrained};
 use echo::ring_buf::RingBuffer;
 use echo::sampler::{default_headroom, Fifo, Prioritised, Sampler, Uniform};
 use echo::staging::PingPongStaging;
@@ -19,19 +19,19 @@ fn test_claimed_caps_at_chunk_write_limit_and_allowance() {
     assert_eq!(claimed.write_limit(), 6);
 
     // Capped at chunk boundary (4).
-    assert_eq!(claimed.try_claim(10, None, None), Some((0, 4)));
+    assert_eq!(claimed.try_claim(10, &Unconstrained, None), Some((0, 4)));
     // Capped at rate limiter allowance (1).
-    let rl_one = RateLimiter::sample_to_insert_ratio(1.0, 1, 4.0); // max_diff = 5 => max_inserts = 5
-    assert_eq!(claimed.try_claim(10, Some(&rl_one), None), Some((4, 1)));
+    let rl_one = RatioLimiter::sample_to_insert_ratio(1.0, 1, 4.0); // max_diff = 5 => max_inserts = 5
+    assert_eq!(claimed.try_claim(10, &rl_one, None), Some((4, 1)));
     // Capped at write_limit - claimed (1).
-    assert_eq!(claimed.try_claim(10, None, None), Some((5, 1)));
+    assert_eq!(claimed.try_claim(10, &Unconstrained, None), Some((5, 1)));
     // Blocked once claimed == write_limit.
-    assert_eq!(claimed.try_claim(1, None, None), None);
+    assert_eq!(claimed.try_claim(1, &Unconstrained, None), None);
     // Blocked when allowance == 0 even if space exists.
     assert!(claimed.advance_write_limit(8));
     assert!(!claimed.advance_write_limit(6));
-    assert_eq!(claimed.try_claim(1, Some(&rl_one), None), None);
-    assert_eq!(claimed.try_claim(5, None, None), Some((6, 2)));
+    assert_eq!(claimed.try_claim(1, &rl_one, None), None);
+    assert_eq!(claimed.try_claim(5, &Unconstrained, None), Some((6, 2)));
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn test_fifo_ready_sample_release_and_wrap() {
 
     assert_eq!(fifo.chunk_size(), 3);
     assert_eq!(fifo.headroom(), 0);
-    assert!(!fifo.has_priorities());
+    assert!(!Fifo::HAS_PRIORITIES);
     assert!(fifo.live_size(&claimed, &committed) < 3);
     assert_eq!(fifo.live_size(&claimed, &committed), 0);
     assert!(!fifo.release_previous(&claimed));
@@ -136,6 +136,15 @@ fn test_fifo_ready_sample_release_and_wrap() {
     committed.commit(6, 3);
     let (v2, _) = fifo.sample(&ring, &claimed, &committed);
     assert_eq!(v2.arrays[0], ring.range_ptr(0, 0, 3));
+}
+
+#[test]
+fn test_unconstrained_is_zst_and_permissive() {
+    assert_eq!(std::mem::size_of::<Unconstrained>(), 0);
+    let rl = Unconstrained;
+    assert_eq!(rl.insert_allowance(0), usize::MAX);
+    assert!(rl.can_sample(0, 0));
+    assert!(!rl.on_sample(4));
 }
 
 // === PingPongStaging ===
@@ -370,7 +379,7 @@ fn test_prioritised_proportions_metadata_determinism_and_sort_indices() {
     let alpha = 0.7;
     let prios: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 1.0, 1.0, 1.0, 1.0];
     let p = Prioritised::new(vec![4], batch_size, capacity, chunk_size, headroom, alpha, false, Some(42));
-    assert!(p.has_priorities());
+    assert!(Prioritised::HAS_PRIORITIES);
     assert!(Fifo::new(batch_size)
         .update_priorities(vec![0], vec![1.0])
         .is_err());

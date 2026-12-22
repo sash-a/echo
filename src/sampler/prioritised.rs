@@ -210,9 +210,7 @@ unsafe impl Sync for Prioritised {}
 unsafe impl Send for Prioritised {}
 
 impl Sampler for Prioritised {
-    fn has_priorities(&self) -> bool {
-        true
-    }
+    const HAS_PRIORITIES: bool = true;
 
     #[inline]
     fn chunk_size(&self) -> usize {
