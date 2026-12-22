@@ -149,7 +149,7 @@ async fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectional
 
     let s = store.clone();
     let consumer = thread::spawn(move || s.sample());
-    thread::sleep(Duration::from_millis(30));
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(!consumer.is_finished(), "consumer should block below min_diff");
 
     // Insert 3 more (total 16): diff = 16 - 12 = 4 >= min_diff => consumer wakes.

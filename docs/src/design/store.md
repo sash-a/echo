@@ -81,9 +81,9 @@ never reset, there is no reset mutex and no ABA hazard across wrap-arounds.
 
 ## The claim-write-commit dance
 
-`insert(samples, priorities, metrics)` (async, drainer pool) and `submit(sample, priority)`
-(synchronous `block_on` wrapper used by in-process `submit()`) follow the same
-three steps:
+`insert(samples, priorities, metrics)` (async, drainer pool) and
+`StoreOps::submit(sample, priority)` (synchronous `block_on` wrapper used by
+in-process `submit()`) follow the same three steps:
 
 1. **Claim.** Call `claimed.try_claim_with(...)` to get `(start, n)` within one
    `Chunk`.

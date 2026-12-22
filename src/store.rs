@@ -536,6 +536,8 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
                 );
                 let mut offset = 0;
                 for (j, &size) in array_sizes.iter().enumerate() {
+                    // SAFETY: slot < ring_capacity, j < array_sizes.len(), this claim owns
+                    // the slot exclusively, and callers guarantee sample.len() == sum(slot_bytes).
                     unsafe {
                         let dst = self.ring.slot_mut(slot, j);
                         std::ptr::copy_nonoverlapping(sample.as_ptr().add(offset), dst, size);
@@ -626,14 +628,15 @@ thread_local! {
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut fut = pin!(fut);
-    let waker = THREAD_WAKER.with(Waker::clone);
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => std::thread::park(),
+    THREAD_WAKER.with(|waker| {
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::park(),
+            }
         }
-    }
+    })
 }
 
 /// Object-safe seam over monomorphised `Store<S, L>` for `PyServer`.

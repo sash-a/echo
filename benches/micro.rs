@@ -34,7 +34,7 @@ const BATCH_SIZE: usize = 256;
 const NUM_BUFFERS: usize = 2;
 const CAPACITY: usize = BATCH_SIZE * NUM_BUFFERS;
 
-/// Samples per `insert_batch` call, for the groups that isolate per-reservation
+/// Samples per `insert` call, for the groups that isolate per-reservation
 /// cost. 1 is a lone sample; `BATCH_SIZE` is a whole batch in one reservation.
 const CHUNKS: [usize; 3] = [1, 16, BATCH_SIZE];
 
@@ -152,7 +152,7 @@ fn make_samples(payload: usize, count: usize) -> Vec<Vec<u8>> {
     (0..count).map(|i| make_payload(payload, i)).collect()
 }
 
-/// `insert_batch` is async but never yields while the ring has space, so a
+/// `insert` is async but never yields while the ring has space, so a
 /// current-thread runtime resolves it without ever parking.
 fn runtime() -> Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -160,7 +160,7 @@ fn runtime() -> Runtime {
         .expect("runtime")
 }
 
-/// The floor under `insert_batch`: the same per-slot, per-array copies into a
+/// The floor under `insert`: the same per-slot, per-array copies into a
 /// `RingBuffer`, with no reservation, commit or metrics. The gap between
 /// this group and `insert_batch` is what the synchronisation costs.
 fn bench_memcpy(c: &mut Criterion) {
@@ -218,11 +218,7 @@ fn bench_insert_batch(c: &mut Criterion) {
         group.throughput(Throughput::Bytes((payload * BATCH_SIZE) as u64));
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             b.iter(|| {
-                rt.block_on(store.insert(
-                    black_box(&slices),
-                    None,
-                    Some(metrics.drainer(0)),
-                ));
+                rt.block_on(store.insert(black_box(&slices), None, Some(metrics.drainer(0))));
                 black_box(store.sample());
             });
         });
@@ -231,7 +227,7 @@ fn bench_insert_batch(c: &mut Criterion) {
     group.finish();
 }
 
-/// Per-reservation cost of `insert_batch`: one batch of 1-byte samples,
+/// Per-reservation cost of `insert`: one batch of 1-byte samples,
 /// inserted `chunk` samples per call, so the CAS, commit and metrics overhead
 /// is not buried under memcpy.
 fn bench_reservation(c: &mut Criterion) {
@@ -251,9 +247,7 @@ fn bench_reservation(c: &mut Criterion) {
                 // One block_on per batch, so its overhead isn't counted per chunk.
                 rt.block_on(async {
                     for part in slices.chunks(chunk) {
-                        store
-                            .insert(black_box(part), None, Some(metrics.drainer(0)))
-                            .await;
+                        store.insert(black_box(part), None, Some(metrics.drainer(0))).await;
                     }
                 });
                 black_box(store.sample());

@@ -51,12 +51,8 @@ async fn test_multi_array() {
         None,
     );
 
-    store
-        .insert(&[&[0x01, 0x02, 0x10, 0x20, 0x30][..]], None, None)
-        .await;
-    store
-        .insert(&[&[0x03, 0x04, 0x40, 0x50, 0x60][..]], None, None)
-        .await;
+    store.insert(&[&[0x01, 0x02, 0x10, 0x20, 0x30][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04, 0x40, 0x50, 0x60][..]], None, None).await;
 
     let view = store.try_sample().unwrap();
     assert_eq!(view.count, 2);
@@ -204,9 +200,7 @@ async fn test_insert_batch_splits_across_batch_boundary() {
     let samples: Vec<Vec<u8>> = (0u8..10).map(|i| vec![i, 0xEE]).collect();
     let refs: Vec<&[u8]> = samples.iter().map(|v| v.as_slice()).collect();
 
-    store
-        .insert(&refs, None, Some(metrics.drainer(0)))
-        .await;
+    store.insert(&refs, None, Some(metrics.drainer(0))).await;
 
     // Drainer-path samples are counted, so we can assert the exact count.
     assert_eq!(metrics.samples_inserted_total(), 10);
@@ -250,9 +244,7 @@ fn test_insert_batch_concurrent_preserves_count_and_integrity() {
                 // so the reservation-CAS path is exercised under contention.
                 let samples: Vec<Vec<u8>> = (0..PER_THREAD).map(|i| vec![t, i]).collect();
                 let refs: Vec<&[u8]> = samples.iter().map(|v| v.as_slice()).collect();
-                store
-                    .insert(&refs, None, Some(metrics.drainer(t as usize)))
-                    .await;
+                store.insert(&refs, None, Some(metrics.drainer(t as usize))).await;
             });
         }));
     }
@@ -371,20 +363,17 @@ async fn test_insert_empty_slice_is_noop() {
 async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
     let fifo = make_store(2, 2);
     let p_vals = [Some(5.0), Some(10.0)];
-    fifo.insert(&[&[1u8, 2][..], &[3u8, 4][..]], Some(&p_vals), None)
-        .await;
+    fifo.insert(&[&[1u8, 2][..], &[3u8, 4][..]], Some(&p_vals), None).await;
     let fifo_view = fifo.try_sample().expect("fifo batch ready");
     assert!(fifo_view.priorities.is_none());
     assert_eq!(read_data(&fifo_view), vec![1, 2, 3, 4]);
 
+    // Split a 2-item insert across chunk boundary (done = 0 then done = 1),
+    // then commit the 4th item so all 4 are sampled without replacement.
     let specs = vec![ArraySpec::new(vec![4], 1)];
-    let sampler = Prioritised::new(vec![4], 2, 4, 2, 2, 1.0, false, Some(7));
-    let prio_store = Store::new(specs, 2, 4, sampler, Unconstrained, None);
-
-    // Single-item insert with priority, then multi-item batch insert with priorities.
-    prio_store
-        .insert(&[&10u32.to_le_bytes()[..]], Some(&[Some(3.0)]), None)
-        .await;
+    let sampler = Prioritised::new(vec![4], 4, 8, 2, 4, 1.0, false, Some(7));
+    let prio_store = Store::new(specs, 4, 8, sampler, Unconstrained, None);
+    prio_store.insert(&[&10u32.to_le_bytes()[..]], Some(&[Some(3.0)]), None).await;
     prio_store
         .insert(
             &[&20u32.to_le_bytes()[..], &30u32.to_le_bytes()[..]],
@@ -392,10 +381,33 @@ async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
             None,
         )
         .await;
-    let prio_view = prio_store.try_sample().expect("prioritised batch ready");
-    let prios = prio_view.priorities.expect("must have priorities");
-    assert_eq!(prios.len(), 2);
-    assert!(prios.iter().all(|&p| p == 3.0 || p == 7.0));
+    prio_store.insert(&[&40u32.to_le_bytes()[..]], Some(&[Some(13.0)]), None).await;
+    let mut prios = prio_store
+        .try_sample()
+        .expect("prioritised batch ready")
+        .priorities
+        .expect("must have priorities");
+    prios.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(prios, vec![3.0, 7.0, 11.0, 13.0]);
+
+    // Insert a 2-item batch into an empty chunk (n == 2, exercising i == 1).
+    let specs2 = vec![ArraySpec::new(vec![4], 1)];
+    let sampler2 = Prioritised::new(vec![4], 2, 4, 2, 2, 1.0, false, Some(11));
+    let prio_store2 = Store::new(specs2, 2, 4, sampler2, Unconstrained, None);
+    prio_store2
+        .insert(
+            &[&50u32.to_le_bytes()[..], &60u32.to_le_bytes()[..]],
+            Some(&[Some(17.0), Some(19.0)]),
+            None,
+        )
+        .await;
+    let mut prios2 = prio_store2
+        .try_sample()
+        .expect("2-item batch ready")
+        .priorities
+        .expect("must have priorities");
+    prios2.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(prios2, vec![17.0, 19.0]);
 }
 
 #[test]
