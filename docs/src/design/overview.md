@@ -17,7 +17,8 @@ stay lock-free on the insert hot path and bounded by memory bandwidth.
   monotonic `claimed` cursor and commit chunks with one `fetch_add`; the single
   consumer owns `write_limit` advancement, `SumTree`, and staging buffers.
 - **Drop the GIL while blocking.** `sample()` parks on a Rust `Condvar` (and
-  in-process `submit()` drops the GIL while spinning), not on a Python lock.
+  in-process `submit()` drops the GIL while parking on `space_available`), not
+  on a Python lock.
 
 ## Data flow
 
@@ -52,7 +53,7 @@ client.send(pytree, prio?)
 | File | Role |
 |---|---|
 | [`transport/`](transport.md) | Accept TCP v2 connections, negotiate `has_priority`, push payloads (and optional priorities) into per-connection SPSC queues. |
-| [`ingress.rs`](ingress.md) | `DrainerPool` (monomorphised via `new<S, L>`). Owns the SPSC queues, drains them, calls `store.insert_batch*`. |
+| [`ingress.rs`](ingress.md) | `DrainerPool` (monomorphised via `new<S, L>`). Owns the SPSC queues, drains them, calls `store.insert`. |
 | [`store.rs`](store.md) | Monomorphised `Store<S, L>` owning `RingBuffer`, `Claimed`, `Committed`, `Sampler`, `RateLimiter`, park/wake primitives, and the `StoreOps` type-erasure seam. |
 | [`ring_buf.rs`](ring-buffer.md) | Columnar pre-allocated `RingBuffer` with `UnsafeCell` interior mutability; knows only `slot_bytes` and raw `capacity`. |
 | [`sampler.rs`](sampler.md) | `Sampler` trait plus `Fifo`, `Uniform`, and `Prioritised` implementations. |

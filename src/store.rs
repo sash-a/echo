@@ -1,9 +1,12 @@
 //! Monomorphised replay-buffer coordinator owning storage, atomic cursors,
 //! sampling strategy, rate limiter, and park/wake primitives.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 #[cfg(feature = "detailed-metrics")]
 use std::time::Instant;
 
@@ -459,24 +462,6 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     }
 
     #[inline]
-    fn write_single_slot(&self, pos: usize, arrays: &[&[u8]], priority: Option<f64>) {
-        let slot = pos % self.claimed.ring_capacity();
-        for (i, &data) in arrays.iter().enumerate() {
-            debug_assert_eq!(data.len(), self.specs[i].num_bytes());
-            unsafe {
-                let dst = self.ring.slot_mut(slot, i);
-                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
-            }
-        }
-        if S::HAS_PRIORITIES {
-            self.sampler.write_initial_priority(slot, priority);
-        }
-        if self.committed.commit(pos, 1).is_some() {
-            self.maybe_notify_consumer();
-        }
-    }
-
-    #[inline]
     fn release_and_maybe_wake(&self) {
         if self.sampler.release_previous(&self.claimed) {
             self.maybe_wake_producers();
@@ -503,76 +488,24 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
         }
     }
 
-    /// Async insert. Awaits on `space_available` when blocked and returns on shutdown.
-    pub async fn insert(&self, arrays: &[&[u8]]) {
-        self.insert_with_priority(arrays, None).await;
-    }
-
-    /// Async insert with an optional initial priority (published by chunk commit).
-    pub async fn insert_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
-        loop {
-            if self.is_shutdown() {
-                return;
-            }
-            let Some((pos, _n)) = self
-                .claimed
-                .try_claim_with(1, |c| self.allowance_for(c), None)
-            else {
-                if !self.wait_for_space().await {
-                    return;
-                }
-                continue;
-            };
-            self.write_single_slot(pos, arrays, priority);
-            return;
-        }
-    }
-
-    /// Synchronous insert. Spins when blocked and returns on shutdown.
-    pub fn insert_sync(&self, arrays: &[&[u8]]) {
-        self.insert_sync_with_priority(arrays, None);
-    }
-
-    /// Synchronous insert with an optional initial priority (published by chunk commit).
-    pub fn insert_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
-        loop {
-            if self.is_shutdown() {
-                return;
-            }
-            let Some((pos, _n)) = self
-                .claimed
-                .try_claim_with(1, |c| self.allowance_for(c), None)
-            else {
-                std::hint::spin_loop();
-                continue;
-            };
-            self.write_single_slot(pos, arrays, priority);
-            return;
-        }
-    }
-
     /// Async batch insert. Reserves up to chunk_size slots per CAS and does
-    /// one commit fetch_add per reservation. Pass `metrics` from a drainer to
-    /// record counters on its per-drainer cache line; pass None for in-process `submit`.
-    pub async fn insert_batch(
-        &self,
-        samples: &[&[u8]],
-        array_sizes: &[usize],
-        metrics: Option<&DrainerMetrics>,
-    ) {
-        self.insert_batch_with_priorities(samples, None, array_sizes, metrics)
-            .await;
-    }
-
-    /// Like [`Self::insert_batch`], attaching optional per-sample initial priorities.
-    pub async fn insert_batch_with_priorities(
+    /// one commit fetch_add per reservation. Each element of `samples` is one
+    /// sample's arrays concatenated in pytree order; pass `metrics` from a
+    /// drainer to record counters on its per-drainer cache line, or `None`
+    /// for in-process `submit`.
+    pub async fn insert(
         &self,
         samples: &[&[u8]],
         priorities: Option<&[Option<f64>]>,
-        array_sizes: &[usize],
         metrics: Option<&DrainerMetrics>,
     ) {
+        if samples.is_empty() {
+            return;
+        }
         debug_assert!(priorities.is_none_or(|p| p.len() == samples.len()));
+        let array_sizes = self.ring.slot_bytes();
+        #[cfg(debug_assertions)]
+        let expected_bytes: usize = array_sizes.iter().sum();
         let ring_capacity = self.claimed.ring_capacity();
         let mut done = 0;
         while done < samples.len() {
@@ -593,6 +526,14 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
             for i in 0..n {
                 let slot = (start + i) % ring_capacity;
                 let sample = samples[done + i];
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    sample.len(),
+                    expected_bytes,
+                    "sample length mismatch: got {}, expected {}",
+                    sample.len(),
+                    expected_bytes
+                );
                 let mut offset = 0;
                 for (j, &size) in array_sizes.iter().enumerate() {
                     unsafe {
@@ -667,12 +608,40 @@ impl<S: Sampler, L: RateLimiter> Store<S, L> {
     }
 }
 
+struct ThreadWaker(std::thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+thread_local! {
+    static THREAD_WAKER: Waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let waker = THREAD_WAKER.with(Waker::clone);
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 /// Object-safe seam over monomorphised `Store<S, L>` for `PyServer`.
 pub trait StoreOps: Send + Sync {
     fn size(&self) -> usize;
     fn has_priorities(&self) -> bool;
     fn sample(&self) -> Option<ConsumerView>;
-    fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>);
+    fn submit(&self, sample: &[u8], priority: Option<f64>);
     fn update_priorities(
         &self,
         keys: Vec<u64>,
@@ -694,8 +663,14 @@ impl<S: Sampler, L: RateLimiter> StoreOps for Store<S, L> {
         Store::sample(self)
     }
 
-    fn submit_sync_with_priority(&self, arrays: &[&[u8]], priority: Option<f64>) {
-        Store::insert_sync_with_priority(self, arrays, priority);
+    fn submit(&self, sample: &[u8], priority: Option<f64>) {
+        let priorities = [priority];
+        let priorities = if S::HAS_PRIORITIES {
+            Some(priorities.as_slice())
+        } else {
+            None
+        };
+        block_on(Store::insert(self, &[sample], priorities, None));
     }
 
     fn update_priorities(

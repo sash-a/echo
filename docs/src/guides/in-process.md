@@ -54,9 +54,10 @@ When you omit `transport=`, `Server` does **not** spin up:
 - The drainer pool.
 - The per-connection SPSC queues.
 
-Instead, `submit()` flattens the pytree, releases the GIL, and calls
-`Store::insert_sync_with_priority` directly, spinning while `write_limit` or a
-`RateLimiter` blocks (returning immediately on `close()`).
+Instead, `submit()` flattens the pytree, validates leaf lengths, releases the
+GIL, and calls `StoreOps::submit` (which drives `Store::insert` via a minimal
+parking `block_on` helper), parking on `space_available` while `write_limit` or
+a `RateLimiter` blocks (returning immediately on `close()`).
 
 ## What you lose
 

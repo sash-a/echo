@@ -27,8 +27,8 @@ fn make_uniform_store<L: RateLimiter>(
     Store::new(specs, batch_size, capacity, sampler, rate_limiter, None)
 }
 
-#[test]
-fn test_min_size_gates_sampling_and_never_blocks_inserts() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_min_size_gates_sampling_and_never_blocks_inserts() {
     let rl = RatioLimiter::min_size(8);
     assert_eq!(rl.insert_allowance(0), usize::MAX);
     assert_eq!(rl.insert_allowance(1_000_000), usize::MAX);
@@ -38,22 +38,22 @@ fn test_min_size_gates_sampling_and_never_blocks_inserts() {
 
     let store = make_uniform_store(16, 4, 4, rl);
     for i in 0u32..4 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     assert!(store.try_sample().is_none());
 
     for i in 4u32..8 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     let view = store.try_sample().expect("min_size reached");
     assert_eq!(view.count, 4);
 }
 
-#[test]
-fn test_min_size_wakes_blocked_consumer_when_threshold_crossed() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_min_size_wakes_blocked_consumer_when_threshold_crossed() {
     let store = Arc::new(make_uniform_store(16, 4, 4, RatioLimiter::min_size(8)));
     for i in 0u32..4 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
 
     let s = store.clone();
@@ -62,14 +62,14 @@ fn test_min_size_wakes_blocked_consumer_when_threshold_crossed() {
     assert!(!consumer.is_finished());
 
     for i in 4u32..8 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     let view = consumer.join().unwrap().expect("consumer should wake");
     assert_eq!(view.count, 4);
 }
 
-#[test]
-fn test_min_size_on_fifo_and_shutdown_unblocks() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_min_size_on_fifo_and_shutdown_unblocks() {
     let specs = vec![ArraySpec::new(vec![4], 1)];
     let store = Arc::new(Store::new(
         specs,
@@ -81,7 +81,7 @@ fn test_min_size_on_fifo_and_shutdown_unblocks() {
     ));
 
     for i in 0u32..4 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     assert!(store.try_sample().is_none());
 
@@ -120,27 +120,27 @@ fn test_sample_to_insert_ratio_bounds_and_fp_rounding() {
     assert!(rl2.can_sample(10, 17));
 }
 
-#[test]
-fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectionally() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectionally() {
     // spi = 1.0, min_size = 8, error_buffer = 4.0 => min_diff = 4.0, max_diff = 12.0.
     let rl = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store = Arc::new(make_uniform_store(24, 4, 4, rl));
 
     // Actors can insert up to max_diff = 12 before being blocked (well below capacity 24).
     for i in 0u32..12 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
 
     let s = store.clone();
-    let producer = thread::spawn(move || {
-        s.insert_sync(&[&12u32.to_le_bytes()]);
+    let producer = tokio::spawn(async move {
+        s.insert(&[&12u32.to_le_bytes()[..]], None, None).await;
     });
-    thread::sleep(Duration::from_millis(30));
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(!producer.is_finished(), "producer should block at max_diff");
 
     // First sample draws 4: samples=4, max_inserts=16 => producer unblocks.
     assert!(store.sample().is_some());
-    producer.join().unwrap();
+    producer.await.unwrap();
 
     // Second sample draws 4: diff = 13 - 4 = 9 >= 4 (allowed).
     assert!(store.sample().is_some());
@@ -154,7 +154,7 @@ fn test_sample_to_insert_ratio_blocks_producers_and_consumer_bidirectionally() {
 
     // Insert 3 more (total 16): diff = 16 - 12 = 4 >= min_diff => consumer wakes.
     for i in 13u32..16 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     assert!(consumer.join().unwrap().is_some());
 }
@@ -172,7 +172,7 @@ async fn test_concurrent_insert_batch_never_overshoots_max_diff() {
         handles.push(tokio::spawn(async move {
             let item = [0xABu8; 4];
             let batch: Vec<&[u8]> = vec![&item; 4];
-            s.insert_batch(&batch, &[4], None).await;
+            s.insert(&batch, None, None).await;
         }));
     }
 
@@ -194,13 +194,13 @@ async fn test_sample_to_insert_ratio_shutdown_unblocks_producer_and_consumer() {
 
     // Fill to max_diff = 12.
     for i in 0u32..12 {
-        store.insert_sync(&[&i.to_le_bytes()]);
+        store.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
 
     // Spawn producer blocked on RatioLimiter (ring still has room up to 24).
     let s_prod = store.clone();
     let producer = tokio::spawn(async move {
-        s_prod.insert(&[&99u32.to_le_bytes()]).await;
+        s_prod.insert(&[&99u32.to_le_bytes()[..]], None, None).await;
     });
 
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -212,7 +212,7 @@ async fn test_sample_to_insert_ratio_shutdown_unblocks_producer_and_consumer() {
     let rl2 = RatioLimiter::sample_to_insert_ratio(1.0, 8, 4.0);
     let store2 = Arc::new(make_uniform_store(24, 4, 4, rl2));
     for i in 0u32..8 {
-        store2.insert_sync(&[&i.to_le_bytes()]);
+        store2.insert(&[&i.to_le_bytes()[..]], None, None).await;
     }
     assert!(store2.sample().is_some()); // samples=4, diff=4
     assert!(store2.sample().is_some()); // samples=8, diff=0 < 4

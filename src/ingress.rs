@@ -207,7 +207,7 @@ impl DrainerPool {
         let idx = self.next_drainer.fetch_add(1, Ordering::Relaxed) % self.transport_txs.len();
         let queue: Arc<ArrayQueue<TransportQueueItem>> =
             Arc::new(ArrayQueue::new(self.producer_queue_size));
-        // 2Q+1: Q in the SPSC queue, Q held by the drainer during insert_batch,
+        // 2Q+1: Q in the SPSC queue, Q held by the drainer during insert,
         // 1 the producer is filling.
         let free_pool: Arc<ArrayQueue<Vec<u8>>> =
             Arc::new(ArrayQueue::new(2 * self.producer_queue_size + 1));
@@ -246,7 +246,6 @@ impl DrainerPool {
 pub async fn drain_round<S: Sampler, L: RateLimiter>(
     transports: &[TransportHandle],
     store: &Arc<Store<S, L>>,
-    array_sizes: &[usize],
     metrics: &crate::metrics::DrainerMetrics,
     round_counter: usize,
 ) -> bool {
@@ -294,7 +293,7 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
         return false;
     }
 
-    // One aggregated insert_batch for everything popped this round.
+    // One aggregated insert for everything popped this round.
     #[cfg(feature = "detailed-metrics")]
     {
         let now = Instant::now();
@@ -306,13 +305,9 @@ pub async fn drain_round<S: Sampler, L: RateLimiter>(
     let slices: Vec<&[u8]> = batch.iter().map(|e| e.data.as_slice()).collect();
     if S::HAS_PRIORITIES {
         let priorities: Vec<Option<f64>> = batch.iter().map(|e| e.priority).collect();
-        store
-            .insert_batch_with_priorities(&slices, Some(&priorities), array_sizes, Some(metrics))
-            .await;
+        store.insert(&slices, Some(&priorities), Some(metrics)).await;
     } else {
-        store
-            .insert_batch(&slices, array_sizes, Some(metrics))
-            .await;
+        store.insert(&slices, None, Some(metrics)).await;
     }
 
     #[cfg(feature = "detailed-metrics")]
@@ -329,7 +324,6 @@ async fn drainer_task<S: Sampler, L: RateLimiter>(
     metrics: Arc<Metrics>,
     drainer_idx: usize,
 ) {
-    let array_sizes: Vec<usize> = store.specs().iter().map(|s| s.num_bytes()).collect();
     let mut transports: Vec<TransportHandle> = Vec::new();
     let mut round_counter: usize = 0;
 
@@ -347,7 +341,6 @@ async fn drainer_task<S: Sampler, L: RateLimiter>(
         let did_work = drain_round(
             &transports,
             &store,
-            &array_sizes,
             metrics.drainer(drainer_idx),
             round_counter,
         )

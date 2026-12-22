@@ -245,6 +245,7 @@ type SampleOut<'py> = (Vec<Bound<'py, PyArray1<u8>>>, Py<PySampleInfo>);
 #[pyclass(name = "_Server")]
 pub struct PyServer {
     store: Arc<dyn StoreOps>,
+    slot_bytes: Vec<usize>,
     drainer_pool: Option<Arc<DrainerPool>>,
     transport: Option<Box<dyn transport::Transport>>,
     metrics: Arc<Metrics>,
@@ -594,10 +595,35 @@ impl PyServer {
                 Some(val)
             }
         };
+        if data.len() != self.slot_bytes.len() {
+            return Err(PyValueError::new_err(format!(
+                "expected {} arrays, got {}",
+                self.slot_bytes.len(),
+                data.len()
+            )));
+        }
+        let mut total_bytes = 0usize;
+        for (i, (leaf, &expected)) in data.iter().zip(&self.slot_bytes).enumerate() {
+            if leaf.len() != expected {
+                return Err(PyValueError::new_err(format!(
+                    "array {i} has wrong byte length: got {}, expected {expected}",
+                    leaf.len()
+                )));
+            }
+            total_bytes += expected;
+        }
         let store = self.store.clone();
         py.detach(move || {
-            let slices: Vec<&[u8]> = data.iter().map(|v| v.as_slice()).collect();
-            store.submit_sync_with_priority(&slices, priority);
+            let payload: Vec<u8> = if data.len() == 1 {
+                data.into_iter().next().unwrap()
+            } else {
+                let mut buf = Vec::with_capacity(total_bytes);
+                for leaf in data {
+                    buf.extend_from_slice(&leaf);
+                }
+                buf
+            };
+            store.submit(&payload, priority);
         });
         Ok(())
     }
@@ -827,6 +853,7 @@ fn build_py_server<S: Sampler + 'static, L: RateLimiter + 'static>(
         py.detach(|| store.pin_host_memory(&roots))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     }
+    let slot_bytes: Vec<usize> = store.specs().iter().map(ArraySpec::num_bytes).collect();
     let store = Arc::new(store);
 
     // Drainer pool + transport are only needed when there's a network
@@ -859,6 +886,7 @@ fn build_py_server<S: Sampler + 'static, L: RateLimiter + 'static>(
 
     Ok(PyServer {
         store,
+        slot_bytes,
         drainer_pool,
         transport: boxed_transport,
         metrics,

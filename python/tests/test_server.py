@@ -291,6 +291,37 @@ class TestSubmit:
 
         server.close()
 
+    def test_submit_rejects_wrong_array_count_and_byte_length(self):
+        single = _Server(shapes=[[4]], dtype_sizes=[4], batch_size=1, num_buffers=2)
+        try:
+            with pytest.raises(ValueError, match="expected 1 arrays, got 2"):
+                single.submit([bytes(16), bytes(16)])
+            with pytest.raises(ValueError, match="expected 1 arrays, got 0"):
+                single.submit([])
+            with pytest.raises(ValueError, match="array 0 has wrong byte length"):
+                single.submit([bytes(8)])
+        finally:
+            single.shutdown()
+
+        multi = _Server(shapes=[[2], [3]], dtype_sizes=[1, 2], batch_size=1, num_buffers=2)
+        try:
+            with pytest.raises(ValueError, match="expected 2 arrays, got 1"):
+                multi.submit([bytes(2)])
+            with pytest.raises(ValueError, match="array 0 has wrong byte length"):
+                multi.submit([bytes(1), bytes(6)])
+            with pytest.raises(ValueError, match="array 1 has wrong byte length"):
+                multi.submit([bytes(2), bytes(4)])
+        finally:
+            multi.shutdown()
+
+        example = {"obs": np.zeros((4,), dtype=np.float32)}
+        server = Server(example, batch_size=1)
+        try:
+            with pytest.raises(ValueError, match="array 0 has wrong byte length"):
+                server.submit({"obs": np.zeros((2,), dtype=np.float32)})
+        finally:
+            server.close()
+
 
 class TestDatasetIter:
     def test_zero_copy_iterates_batches(self):

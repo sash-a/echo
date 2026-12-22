@@ -218,9 +218,9 @@ fn bench_insert_batch(c: &mut Criterion) {
         group.throughput(Throughput::Bytes((payload * BATCH_SIZE) as u64));
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             b.iter(|| {
-                rt.block_on(store.insert_batch(
+                rt.block_on(store.insert(
                     black_box(&slices),
-                    &sizes,
+                    None,
                     Some(metrics.drainer(0)),
                 ));
                 black_box(store.sample());
@@ -239,7 +239,6 @@ fn bench_reservation(c: &mut Criterion) {
     let mut group = c.benchmark_group("reservation");
 
     let specs = vec![ArraySpec::new(vec![1], 1)];
-    let sizes = array_sizes(&specs);
     let metrics = Metrics::new(1);
     let store = make_store(specs, BATCH_SIZE, NUM_BUFFERS, &metrics);
     let owned = make_samples(1, BATCH_SIZE);
@@ -253,7 +252,7 @@ fn bench_reservation(c: &mut Criterion) {
                 rt.block_on(async {
                     for part in slices.chunks(chunk) {
                         store
-                            .insert_batch(black_box(part), &sizes, Some(metrics.drainer(0)))
+                            .insert(black_box(part), None, Some(metrics.drainer(0)))
                             .await;
                     }
                 });
@@ -304,20 +303,20 @@ fn bench_sample(c: &mut Criterion) {
     // one more, for the batch the consumer still has when the refill starts.
     const REFILL: usize = 64;
 
+    let rt = runtime();
     let mut group = c.benchmark_group("sample");
 
     for (name, dims) in pytrees() {
         let specs: Vec<ArraySpec> = dims.iter().map(|_| ArraySpec::new(vec![1], 1)).collect();
         let metrics = Metrics::new(1);
         let store = make_store(specs, 1, REFILL + 1, &metrics);
-        let sample = [0u8];
-        let arrays: Vec<&[u8]> = dims.iter().map(|_| sample.as_slice()).collect();
+        let payload = vec![0u8; dims.len()];
 
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             // iter_batched runs all REFILL setups, then times all REFILL
             // routines, so a batch is always ready and `sample` never blocks.
             b.iter_batched(
-                || store.insert_sync(&arrays),
+                || rt.block_on(store.insert(&[payload.as_slice()], None, None)),
                 |()| store.sample(),
                 BatchSize::NumIterations(REFILL as u64),
             );
@@ -378,7 +377,6 @@ fn bench_drain_round(c: &mut Criterion) {
                     rt.block_on(drain_round(
                         &transports,
                         &store,
-                        &sizes,
                         metrics.drainer(0),
                         round as usize,
                     ));

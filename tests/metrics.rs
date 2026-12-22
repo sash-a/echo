@@ -20,25 +20,19 @@ fn make_transport(capacity: usize) -> (TransportHandle, Arc<ArrayQueue<Vec<u8>>>
     (handle, free_pool)
 }
 
-fn make_store_and_sizes() -> (Arc<Store<Fifo, Unconstrained>>, Vec<usize>) {
+fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
     let specs = vec![ArraySpec::new(vec![2], 1)];
     let batch_size = 4;
     let num_batches = 4;
     let capacity = batch_size * num_batches;
-    let store = Arc::new(Store::new(
-        specs.clone(),
+    Arc::new(Store::new(
+        specs,
         batch_size,
         capacity,
         Fifo::new(batch_size),
         Unconstrained,
         None,
-    ));
-    let array_sizes: Vec<usize> = specs.iter().map(|s| s.num_bytes()).collect();
-    (store, array_sizes)
-}
-
-fn make_store() -> Arc<Store<Fifo, Unconstrained>> {
-    make_store_and_sizes().0
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -87,7 +81,7 @@ fn test_metrics_active_connections_and_push_blocked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drain_round_publishes_pre_drain_sum_and_max() {
-    let (store, array_sizes) = make_store_and_sizes();
+    let store = make_store();
     let metrics = Metrics::new(1);
 
     let (t1, p1) = make_transport(16);
@@ -109,7 +103,7 @@ async fn test_drain_round_publishes_pre_drain_sum_and_max() {
     let q1 = t1.queue.clone();
     let q2 = t2.queue.clone();
     let transports = vec![t1, t2];
-    let did_work = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
+    let did_work = drain_round(&transports, &store, metrics.drainer(0), 0).await;
 
     assert!(did_work);
     assert_eq!(metrics.drainer(0).queue_depth_sum(), 8);
@@ -120,12 +114,12 @@ async fn test_drain_round_publishes_pre_drain_sum_and_max() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drain_round_empty_queues_zero_sum() {
-    let (store, array_sizes) = make_store_and_sizes();
+    let store = make_store();
     let metrics = Metrics::new(1);
 
     let (t, _p) = make_transport(16);
     let transports = vec![t];
-    let did_work = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
+    let did_work = drain_round(&transports, &store, metrics.drainer(0), 0).await;
 
     assert!(!did_work);
     assert_eq!(metrics.drainer(0).queue_depth_sum(), 0);
@@ -134,7 +128,7 @@ async fn test_drain_round_empty_queues_zero_sum() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drain_round_records_samples_inserted() {
-    let (store, array_sizes) = make_store_and_sizes();
+    let store = make_store();
     let metrics = Metrics::new(1);
 
     let (transport, pool) = make_transport(16);
@@ -147,7 +141,7 @@ async fn test_drain_round_records_samples_inserted() {
     }
     let transports = vec![transport];
 
-    let did_work = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
+    let did_work = drain_round(&transports, &store, metrics.drainer(0), 0).await;
     assert!(did_work);
     assert_eq!(metrics.drainer(0).samples_inserted(), 4);
     assert_eq!(metrics.samples_inserted_total(), 4);
@@ -156,7 +150,7 @@ async fn test_drain_round_records_samples_inserted() {
 #[cfg(feature = "detailed-metrics")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_drain_round_records_detailed_counters() {
-    let (store, array_sizes) = make_store_and_sizes();
+    let store = make_store();
     let metrics = Metrics::new(1);
 
     let (transport, pool) = make_transport(16);
@@ -169,7 +163,7 @@ async fn test_drain_round_records_detailed_counters() {
     }
     let transports = vec![transport];
 
-    let _ = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
+    let _ = drain_round(&transports, &store, metrics.drainer(0), 0).await;
 
     assert!(metrics.cas_success_total() >= 1);
     assert_eq!(metrics.memcpy_aggregate().count, 1);
@@ -185,14 +179,13 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
     let capacity = batch_size * num_batches;
     let metrics = Metrics::new(1);
     let store = Arc::new(Store::new(
-        specs.clone(),
+        specs,
         batch_size,
         capacity,
         Fifo::new(batch_size),
         Unconstrained,
         Some(metrics.clone()),
     ));
-    let array_sizes: Vec<usize> = specs.iter().map(|s| s.num_bytes()).collect();
 
     let (transport, pool) = make_transport(16);
     for _ in 0..batch_size {
@@ -206,7 +199,7 @@ async fn test_drain_round_notifies_consumer_after_batch_fills() {
 
     assert_eq!(metrics.notify_count(), 0);
 
-    let _ = drain_round(&transports, &store, &array_sizes, metrics.drainer(0), 0).await;
+    let _ = drain_round(&transports, &store, metrics.drainer(0), 0).await;
 
     assert_eq!(metrics.notify_count(), 1);
     assert_eq!(metrics.samples_inserted_total(), batch_size as u64);
@@ -218,7 +211,7 @@ async fn test_drain_round_notifies_space_available() {
     // drain_round must notify_one on space_available after popping from a
     // queue, or a producer parked on space_available.notified() after a
     // failed push will sit there forever.
-    let (store, array_sizes) = make_store_and_sizes();
+    let store = make_store();
     let metrics = Metrics::new(1);
 
     let (transport, pool) = make_transport(2);
@@ -243,7 +236,7 @@ async fn test_drain_round_notifies_space_available() {
     });
     tokio::task::yield_now().await;
 
-    let _ = drain_round(&[transport], &store, &array_sizes, metrics.drainer(0), 0).await;
+    let _ = drain_round(&[transport], &store, metrics.drainer(0), 0).await;
 
     tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
         .await

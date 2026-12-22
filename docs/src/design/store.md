@@ -81,9 +81,9 @@ never reset, there is no reset mutex and no ABA hazard across wrap-arounds.
 
 ## The claim-write-commit dance
 
-`insert_batch` / `insert_batch_with_priorities` (async, drainer pool) and
-`insert_sync` / `insert_sync_with_priority` (synchronous, in-process
-`submit()`) follow the same three steps:
+`insert(samples, priorities, metrics)` (async, drainer pool) and `submit(sample, priority)`
+(synchronous `block_on` wrapper used by in-process `submit()`) follow the same
+three steps:
 
 1. **Claim.** Call `claimed.try_claim_with(...)` to get `(start, n)` within one
    `Chunk`.
@@ -95,10 +95,10 @@ never reset, there is no reset mutex and no ABA hazard across wrap-arounds.
 
 When `try_claim_with` returns `None`:
 
-- Async paths (`insert`, `insert_batch*`) call `wait_for_space()` and await
-  `space_available`.
-- Sync paths (`insert_sync*`) spin with `std::hint::spin_loop()` until space or
-  `RateLimiter` allowance opens, or `shutdown` is set.
+- Async callers (`insert`) call `wait_for_space()` and await `space_available`.
+- Sync callers (`StoreOps::submit`) poll `insert` via a minimal `block_on` helper
+  backed by `std::thread::park()` until `space_available` fires or `shutdown` is
+  set.
 
 ## Centralised park/wake & `WaiterGuard`
 
@@ -143,7 +143,7 @@ On entry to `sample()` / `try_sample()`:
 - `size()`
 - `has_priorities()`
 - `sample()`
-- `submit_sync_with_priority(arrays, priority)`
+- `submit(sample, priority)`
 - `update_priorities(keys, priorities)`
 - `shutdown()`
 
