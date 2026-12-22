@@ -42,7 +42,7 @@ every array shape/dtype size, closing the socket on mismatch.
 After reading the frame, the server calls `sender.push(buf).await` (or
 `sender.push_with_priority(buf, priority).await`), which carries the optional
 `f64` inside `TransportQueueItem` through `DrainerPool` into
-`Store::insert_batch_with_priorities`.
+`Store::insert`.
 
 ## Ack pacing
 

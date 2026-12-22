@@ -10,7 +10,7 @@ recycling pool, and producer backpressure into the queues.
 Conn 0 ──> SPSC 0 ──┐
 Conn 1 ──> SPSC 1 ──┼── Drainer 0 ──┐
 Conn 2 ──> SPSC 2 ──┘               │
-Conn 3 ──> SPSC 3 ──┐               ├── store.insert_batch*()
+Conn 3 ──> SPSC 3 ──┐               ├── store.insert()
 Conn 4 ──> SPSC 4 ──┼── Drainer 1 ──┘
 Conn 5 ──> SPSC 5 ──┘
 ```
@@ -27,7 +27,7 @@ monomorphises `drainer_task<S, L>` for the exact `Store<S, L>` type.
 
 Reading a sample off the network needs a `Vec<u8>` to read into. Each
 connection carries a free pool of `Vec<u8>`s sized to `2 * producer_queue_size + 1`
-(up to `Q` in the SPSC queue, `Q` held by the drainer during `insert_batch*`,
+(up to `Q` in the SPSC queue, `Q` held by the drainer during `insert`,
 plus `1` currently being filled):
 
 1. Transport calls `sender.acquire(payload_size)`, popping from the free pool
@@ -37,7 +37,7 @@ plus `1` currently being filled):
    `sender.push_with_priority(buf, priority).await`, enqueueing a
    `TransportQueueItem { data, priority, free_pool }`.
 3. Drainer pops items, passes slices (and priorities when `S::HAS_PRIORITIES`)
-   to `store.insert_batch*`, then drops the local `Vec<TransportQueueItem>`.
+   to `store.insert`, then drops the local `Vec<TransportQueueItem>`.
 4. `TransportQueueItem::Drop` pushes `std::mem::take(&mut self.data)` back
    into `free_pool`, preserving `len` so the next `read_exact` skips zero-fill.
 
@@ -75,11 +75,11 @@ backpressure).
    `round_counter % n_queues` so no connection is starved or systematically
    first. For each queue, pop at most the snapshot `queue.len()` and call
    `transport.space_available.notify_one()` immediately after popping.
-2. **One `store.insert_batch*` call.** Pass all popped payloads to `Store`.
-   When `S::HAS_PRIORITIES` is `true`, collect `Vec<Option<f64>>` and call
-   `insert_batch_with_priorities`; otherwise call `insert_batch` with zero
-   priority overhead. `Claimed::try_claim_with` caps each reservation at the
-   `Chunk` boundary (and any `RateLimiter` allowance).
+2. **One `store.insert` call.** Pass all popped payloads to `Store`.
+   When `S::HAS_PRIORITIES` is `true`, collect `Vec<Option<f64>>` and pass
+   `Some(&priorities)`; otherwise pass `None` with zero priority overhead.
+   `Claimed::try_claim_with` caps each reservation at the `Chunk` boundary
+   (and any `RateLimiter` allowance).
 
 When `drain_round` returns `false`, the drainer awaits its `wake` `Notify`.
 
@@ -100,7 +100,7 @@ With `--features detailed-metrics`:
 - `TransportQueueItem` records `pushed_at: Instant`; `drain_round` subtracts it
   to record per-sample `queue_dwell_ns`.
 - `drain_round` records wall-clock time when `did_work` is `true`.
-- `Store::insert_batch_with_priorities` records per-reservation `memcpy_ns`.
+- `Store::insert` records per-reservation `memcpy_ns`.
 
 Without the feature, all three compile to no-ops. See
 [Reading metrics](../guides/metrics.md).

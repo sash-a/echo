@@ -60,7 +60,7 @@ All three are zero-valued `HistSnapshot`s in the default build.
 
 ### `drain_round`
 Wall-clock for one `drain_round` that did work. p99/tail captures stalls
-(e.g. `insert_batch*` blocked on `write_limit` or a `RateLimiter`).
+(e.g. `Store::insert` blocked on `write_limit` or a `RateLimiter`).
 
 ### `memcpy`
 Time to memcpy all samples for **one reservation** (not per-sample).

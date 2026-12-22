@@ -197,7 +197,7 @@ async fn test_multi_drainer_pool_distributes_load() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_push_blocks_and_records_metric_when_saturated() {
     // SPSC queue size 1 + a 4-slot store with no consumer: the drainer's
-    // `insert_batch` will block once the store fills, the SPSC will then
+    // `insert` will block once the store fills, the SPSC will then
     // fill, and the next `push` must wait on space_available. We never
     // sample so the saturation is permanent.
     let elem_bytes = 2;
@@ -240,7 +240,7 @@ async fn test_push_blocks_and_records_metric_when_saturated() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_shutdown_stops_drainers() {
     // Setup with capacity well above what we push so the drainer never
-    // blocks inside `insert_batch` — that's the only case `shutdown()` can
+    // blocks inside `insert` — that's the only case `shutdown()` can
     // unblock from.
     let elem_bytes = 2;
     let store = make_store(4, 4, elem_bytes); // capacity 16

@@ -22,7 +22,7 @@ use echo::host_pinning::{pin_all, unpin_all, CudaApi, PinError, Region, Register
 use echo::rate_limiter::Unconstrained;
 use echo::ring_buf::RingBuffer;
 use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Uniform};
-use echo::store::Store;
+use echo::store::{Store, StoreOps};
 
 // ===========================================================================
 // Resolution: the three-rung ladder
@@ -424,12 +424,14 @@ fn store_pin_with_uniform_pins_only_staging_buffers_rolls_back_and_unregisters()
     assert!(UNREGISTERED.with(|c| c.borrow().is_empty()));
 
     // Verify returned views come from the registered staging regions.
-    let a0 = [1u8; 64];
-    let b0 = [2u8; 128];
-    let a1 = [3u8; 64];
-    let b1 = [4u8; 128];
-    store.insert_sync(&[&a0[..], &b0[..]]);
-    store.insert_sync(&[&a1[..], &b1[..]]);
+    let s0: Vec<u8> = std::iter::repeat_n(1u8, 64)
+        .chain(std::iter::repeat_n(2u8, 128))
+        .collect();
+    let s1: Vec<u8> = std::iter::repeat_n(3u8, 64)
+        .chain(std::iter::repeat_n(4u8, 128))
+        .collect();
+    StoreOps::submit(&store, &s0, None);
+    StoreOps::submit(&store, &s1, None);
     let v1 = store.try_sample().unwrap();
     let v2 = store.try_sample().unwrap();
     for view in [&v1, &v2] {
@@ -489,12 +491,14 @@ fn store_pin_with_prioritised_pins_only_staging_buffers_rolls_back_and_unregiste
     assert_eq!(registered.len(), 4, "2 ping-pong banks * 2 arrays");
     assert!(UNREGISTERED.with(|c| c.borrow().is_empty()));
 
-    let a0 = [1u8; 64];
-    let b0 = [2u8; 128];
-    let a1 = [3u8; 64];
-    let b1 = [4u8; 128];
-    store.insert_sync_with_priority(&[&a0[..], &b0[..]], Some(1.0));
-    store.insert_sync_with_priority(&[&a1[..], &b1[..]], Some(2.0));
+    let s0: Vec<u8> = std::iter::repeat_n(1u8, 64)
+        .chain(std::iter::repeat_n(2u8, 128))
+        .collect();
+    let s1: Vec<u8> = std::iter::repeat_n(3u8, 64)
+        .chain(std::iter::repeat_n(4u8, 128))
+        .collect();
+    StoreOps::submit(&store, &s0, Some(1.0));
+    StoreOps::submit(&store, &s1, Some(2.0));
     let v1 = store.try_sample().unwrap();
     let v2 = store.try_sample().unwrap();
     for view in [&v1, &v2] {

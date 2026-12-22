@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use echo::array_spec::ArraySpec;
 use echo::metrics::Metrics;
-use echo::rate_limiter::Unconstrained;
+use echo::rate_limiter::{RatioLimiter, Unconstrained};
 use echo::sampler::{default_uniform_headroom, Fifo, Prioritised, Uniform};
-use echo::store::Store;
+use echo::store::{Store, StoreOps};
 
 fn make_store(batch_size: usize, num_batches: usize) -> Store<Fifo, Unconstrained> {
     let specs = vec![ArraySpec::new(vec![2], 1)]; // 2 bytes per sample
@@ -27,19 +27,19 @@ fn read_data(view: &echo::store::ConsumerView) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
 }
 
-#[test]
-fn test_insert_and_sample_basic() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_insert_and_sample_basic() {
     let store = make_store(2, 2);
-    store.insert_sync(&[&[0xAA, 0xBB]]);
-    store.insert_sync(&[&[0xCC, 0xDD]]);
+    store.insert(&[&[0xAA, 0xBB][..]], None, None).await;
+    store.insert(&[&[0xCC, 0xDD][..]], None, None).await;
 
     let view = store.try_sample().expect("should have a batch");
     assert_eq!(view.count, 2);
     assert_eq!(read_data(&view), vec![0xAA, 0xBB, 0xCC, 0xDD]);
 }
 
-#[test]
-fn test_multi_array() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_multi_array() {
     let specs = vec![ArraySpec::new(vec![2], 1), ArraySpec::new(vec![3], 1)];
     let capacity = 4;
     let store = Store::new(
@@ -51,8 +51,8 @@ fn test_multi_array() {
         None,
     );
 
-    store.insert_sync(&[&[0x01, 0x02], &[0x10, 0x20, 0x30]]);
-    store.insert_sync(&[&[0x03, 0x04], &[0x40, 0x50, 0x60]]);
+    store.insert(&[&[0x01, 0x02, 0x10, 0x20, 0x30][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04, 0x40, 0x50, 0x60][..]], None, None).await;
 
     let view = store.try_sample().unwrap();
     assert_eq!(view.count, 2);
@@ -63,54 +63,54 @@ fn test_multi_array() {
     assert_eq!(d1, &[0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
 }
 
-#[test]
-fn test_pool_cycling() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_pool_cycling() {
     let store = make_store(2, 3);
 
-    store.insert_sync(&[&[0x01, 0x02]]);
-    store.insert_sync(&[&[0x03, 0x04]]);
+    store.insert(&[&[0x01, 0x02][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04][..]], None, None).await;
     let v1 = store.try_sample().unwrap();
     assert_eq!(read_data(&v1), vec![0x01, 0x02, 0x03, 0x04]);
 
-    store.insert_sync(&[&[0x05, 0x06]]);
-    store.insert_sync(&[&[0x07, 0x08]]);
+    store.insert(&[&[0x05, 0x06][..]], None, None).await;
+    store.insert(&[&[0x07, 0x08][..]], None, None).await;
     let v2 = store.try_sample().unwrap();
     assert_eq!(read_data(&v2), vec![0x05, 0x06, 0x07, 0x08]);
 
-    store.insert_sync(&[&[0x09, 0x0A]]);
-    store.insert_sync(&[&[0x0B, 0x0C]]);
+    store.insert(&[&[0x09, 0x0A][..]], None, None).await;
+    store.insert(&[&[0x0B, 0x0C][..]], None, None).await;
     let v3 = store.try_sample().unwrap();
     assert_eq!(read_data(&v3), vec![0x09, 0x0A, 0x0B, 0x0C]);
 }
 
-#[test]
-fn test_try_sample_not_enough() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_try_sample_not_enough() {
     let store = make_store(4, 2);
-    store.insert_sync(&[&[0x01, 0x02]]);
-    store.insert_sync(&[&[0x03, 0x04]]);
+    store.insert(&[&[0x01, 0x02][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04][..]], None, None).await;
     assert!(store.try_sample().is_none());
 }
 
-#[test]
-fn test_try_sample_releases_previous() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_try_sample_releases_previous() {
     let store = make_store(2, 2); // capacity=4
 
-    store.insert_sync(&[&[0x01, 0x02]]);
-    store.insert_sync(&[&[0x03, 0x04]]);
+    store.insert(&[&[0x01, 0x02][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04][..]], None, None).await;
     let _v1 = store.try_sample().unwrap();
 
-    store.insert_sync(&[&[0x05, 0x06]]);
-    store.insert_sync(&[&[0x07, 0x08]]);
+    store.insert(&[&[0x05, 0x06][..]], None, None).await;
+    store.insert(&[&[0x07, 0x08][..]], None, None).await;
 
     // Ring is full (4 used). try_sample releases previous batch first.
     let v2 = store.try_sample().unwrap();
     assert_eq!(read_data(&v2), vec![0x05, 0x06, 0x07, 0x08]);
 
     // After releasing v1's slots, we can insert again.
-    store.insert_sync(&[&[0x09, 0x0A]]);
+    store.insert(&[&[0x09, 0x0A][..]], None, None).await;
     assert!(store.try_sample().is_none()); // only 1, need 2
 
-    store.insert_sync(&[&[0x0B, 0x0C]]);
+    store.insert(&[&[0x0B, 0x0C][..]], None, None).await;
     assert!(store.try_sample().is_some());
 }
 
@@ -126,21 +126,21 @@ fn test_shutdown_returns_none() {
     assert!(handle.join().unwrap().is_none());
 }
 
-#[test]
-fn test_backpressure() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_backpressure() {
     let store = Arc::new(make_store(2, 2)); // capacity=4
 
-    store.insert_sync(&[&[0x01, 0x02]]);
-    store.insert_sync(&[&[0x02, 0x03]]);
-    store.insert_sync(&[&[0x03, 0x04]]);
-    store.insert_sync(&[&[0x04, 0x05]]);
+    store.insert(&[&[0x01, 0x02][..]], None, None).await;
+    store.insert(&[&[0x02, 0x03][..]], None, None).await;
+    store.insert(&[&[0x03, 0x04][..]], None, None).await;
+    store.insert(&[&[0x04, 0x05][..]], None, None).await;
     // Ring full.
 
     let inserted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ins = inserted.clone();
     let s = store.clone();
     let handle = thread::spawn(move || {
-        s.insert_sync(&[&[0xFF, 0xFE]]);
+        StoreOps::submit(&*s, &[0xFF, 0xFE], None);
         ins.store(true, std::sync::atomic::Ordering::Release);
     });
 
@@ -161,27 +161,27 @@ fn test_capacity_minimum() {
     make_store(2, 1);
 }
 
-#[test]
-fn test_store_size_tracks_commits_and_samples() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_store_size_tracks_commits_and_samples() {
     let store = make_store(2, 2);
     assert_eq!(store.size(), 0, "empty store");
 
-    store.insert_sync(&[&[0xAA, 0xBB]]);
-    store.insert_sync(&[&[0xCC, 0xDD]]);
+    store.insert(&[&[0xAA, 0xBB][..]], None, None).await;
+    store.insert(&[&[0xCC, 0xDD][..]], None, None).await;
     assert_eq!(store.size(), 2, "2 inserted, none sampled");
 
     let _view = store.try_sample().expect("batch ready");
     assert_eq!(store.size(), 0, "batch sampled → queue empty");
 }
 
-#[test]
-fn test_many_batches_sequential() {
+#[tokio::test(flavor = "multi_thread")]
+async fn test_many_batches_sequential() {
     let store = make_store(2, 3);
     for batch_idx in 0u8..10 {
         let a = batch_idx * 2;
         let b = batch_idx * 2 + 1;
-        store.insert_sync(&[&[a, 0]]);
-        store.insert_sync(&[&[b, 0]]);
+        store.insert(&[&[a, 0][..]], None, None).await;
+        store.insert(&[&[b, 0][..]], None, None).await;
         let view = store.sample().unwrap();
         let data = read_data(&view);
         assert_eq!(data[0], a);
@@ -195,15 +195,12 @@ async fn test_insert_batch_splits_across_batch_boundary() {
     // call forces 3 reservations: 4+4+2.
     let store = Arc::new(make_store(4, 3));
     let metrics = Metrics::new(1);
-    let array_sizes = vec![2usize]; // one array, 2 bytes per sample
 
     // Each sample is one pytree — 2 bytes. Tag byte 0 = index; byte 1 = 0xEE.
     let samples: Vec<Vec<u8>> = (0u8..10).map(|i| vec![i, 0xEE]).collect();
     let refs: Vec<&[u8]> = samples.iter().map(|v| v.as_slice()).collect();
 
-    store
-        .insert_batch(&refs, &array_sizes, Some(metrics.drainer(0)))
-        .await;
+    store.insert(&refs, None, Some(metrics.drainer(0))).await;
 
     // Drainer-path samples are counted, so we can assert the exact count.
     assert_eq!(metrics.samples_inserted_total(), 10);
@@ -232,13 +229,11 @@ fn test_insert_batch_concurrent_preserves_count_and_integrity() {
 
     let store = Arc::new(make_store(4, 6));
     let metrics = Metrics::new(THREADS as usize);
-    let array_sizes = Arc::new(vec![2usize]);
 
     let mut handles = Vec::new();
     for t in 0..THREADS {
         let store = store.clone();
         let metrics = metrics.clone();
-        let array_sizes = array_sizes.clone();
         handles.push(thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -249,9 +244,7 @@ fn test_insert_batch_concurrent_preserves_count_and_integrity() {
                 // so the reservation-CAS path is exercised under contention.
                 let samples: Vec<Vec<u8>> = (0..PER_THREAD).map(|i| vec![t, i]).collect();
                 let refs: Vec<&[u8]> = samples.iter().map(|v| v.as_slice()).collect();
-                store
-                    .insert_batch(&refs, &array_sizes, Some(metrics.drainer(t as usize)))
-                    .await;
+                store.insert(&refs, None, Some(metrics.drainer(t as usize))).await;
             });
         }));
     }
@@ -291,7 +284,7 @@ fn test_concurrent_insert_data_integrity() {
         for i in 0u8..12 {
             let s = s.clone();
             handles.push(thread::spawn(move || {
-                s.insert_sync(&[&[i, i + 100]]);
+                StoreOps::submit(&*s, &[i, i + 100], None);
             }));
         }
         for h in handles {
@@ -316,32 +309,32 @@ fn test_concurrent_insert_data_integrity() {
 }
 
 #[test]
-fn test_shutdown_unblocks_insert_sync() {
+fn test_shutdown_unblocks_submit() {
     let store = Arc::new(make_store(2, 2)); // capacity=4
     for _ in 0..4 {
-        store.insert_sync(&[&[1, 2]]);
+        StoreOps::submit(&*store, &[1, 2], None);
     }
 
     let s = store.clone();
-    let handle = thread::spawn(move || s.insert_sync(&[&[9, 9]]));
+    let handle = thread::spawn(move || StoreOps::submit(&*s, &[9, 9], None));
     thread::sleep(Duration::from_millis(50));
     store.shutdown();
     handle.join().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_shutdown_unblocks_async_insert_and_insert_batch() {
+async fn test_shutdown_unblocks_async_insert() {
     let store = Arc::new(make_store(2, 2)); // capacity=4
     for _ in 0..4 {
-        store.insert_sync(&[&[1, 2]]);
+        store.insert(&[&[1, 2][..]], None, None).await;
     }
 
     let s1 = store.clone();
-    let t1 = tokio::spawn(async move { s1.insert(&[&[3, 4]]).await });
+    let t1 = tokio::spawn(async move { s1.insert(&[&[3, 4][..]], None, None).await });
     let s2 = store.clone();
     let t2 = tokio::spawn(async move {
         let sample = [5u8, 6u8];
-        s2.insert_batch(&[sample.as_slice()], &[2], None).await;
+        s2.insert(&[sample.as_slice()], None, None).await;
     });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -353,8 +346,103 @@ async fn test_shutdown_unblocks_async_insert_and_insert_batch() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(2), t2)
         .await
-        .expect("insert_batch did not unblock on shutdown")
+        .expect("insert did not unblock on shutdown")
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_insert_empty_slice_is_noop() {
+    let store = make_store(2, 2);
+    store.insert(&[], None, None).await;
+    store.insert(&[], Some(&[]), None).await;
+    assert_eq!(store.size(), 0);
+    assert!(store.try_sample().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_insert_priorities_on_prioritised_and_ignored_on_fifo() {
+    let fifo = make_store(2, 2);
+    let p_vals = [Some(5.0), Some(10.0)];
+    fifo.insert(&[&[1u8, 2][..], &[3u8, 4][..]], Some(&p_vals), None).await;
+    let fifo_view = fifo.try_sample().expect("fifo batch ready");
+    assert!(fifo_view.priorities.is_none());
+    assert_eq!(read_data(&fifo_view), vec![1, 2, 3, 4]);
+
+    // Split a 2-item insert across chunk boundary (done = 0 then done = 1),
+    // then commit the 4th item so all 4 are sampled without replacement.
+    let specs = vec![ArraySpec::new(vec![4], 1)];
+    let sampler = Prioritised::new(vec![4], 4, 8, 2, 4, 1.0, false, Some(7));
+    let prio_store = Store::new(specs, 4, 8, sampler, Unconstrained, None);
+    prio_store.insert(&[&10u32.to_le_bytes()[..]], Some(&[Some(3.0)]), None).await;
+    prio_store
+        .insert(
+            &[&20u32.to_le_bytes()[..], &30u32.to_le_bytes()[..]],
+            Some(&[Some(7.0), Some(11.0)]),
+            None,
+        )
+        .await;
+    prio_store.insert(&[&40u32.to_le_bytes()[..]], Some(&[Some(13.0)]), None).await;
+    let mut prios = prio_store
+        .try_sample()
+        .expect("prioritised batch ready")
+        .priorities
+        .expect("must have priorities");
+    prios.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(prios, vec![3.0, 7.0, 11.0, 13.0]);
+
+    // Insert a 2-item batch into an empty chunk (n == 2, exercising i == 1).
+    let specs2 = vec![ArraySpec::new(vec![4], 1)];
+    let sampler2 = Prioritised::new(vec![4], 2, 4, 2, 2, 1.0, false, Some(11));
+    let prio_store2 = Store::new(specs2, 2, 4, sampler2, Unconstrained, None);
+    prio_store2
+        .insert(
+            &[&50u32.to_le_bytes()[..], &60u32.to_le_bytes()[..]],
+            Some(&[Some(17.0), Some(19.0)]),
+            None,
+        )
+        .await;
+    let mut prios2 = prio_store2
+        .try_sample()
+        .expect("2-item batch ready")
+        .priorities
+        .expect("must have priorities");
+    prios2.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(prios2, vec![17.0, 19.0]);
+}
+
+#[test]
+fn test_submit_parks_on_rate_limiter_and_wakes_on_sample_or_shutdown() {
+    let specs = vec![ArraySpec::new(vec![4], 1)];
+    let sampler = Uniform::new(vec![4], 4, 16, 4, 4, true, Some(1));
+    let rl = RatioLimiter::sample_to_insert_ratio(1.0, 4, 4.0); // max_diff = 8
+    let store = Arc::new(Store::new(specs, 4, 16, sampler, rl, None));
+
+    for i in 0u32..8 {
+        StoreOps::submit(&*store, &i.to_le_bytes(), None);
+    }
+
+    let s = store.clone();
+    let blocked = thread::spawn(move || {
+        StoreOps::submit(&*s, &8u32.to_le_bytes(), None);
+    });
+    thread::sleep(Duration::from_millis(40));
+    assert!(!blocked.is_finished(), "submit should park at max_diff");
+
+    assert!(store.sample().is_some());
+    blocked.join().unwrap();
+
+    // Fill back up to new max_diff (12), then confirm shutdown unblocks submit.
+    for i in 9u32..12 {
+        StoreOps::submit(&*store, &i.to_le_bytes(), None);
+    }
+    let s2 = store.clone();
+    let blocked_shutdown = thread::spawn(move || {
+        StoreOps::submit(&*s2, &12u32.to_le_bytes(), None);
+    });
+    thread::sleep(Duration::from_millis(40));
+    assert!(!blocked_shutdown.is_finished());
+    store.shutdown();
+    blocked_shutdown.join().unwrap();
 }
 
 // === Uniform Store & Stress Tests ===
@@ -428,7 +516,10 @@ async fn test_uniform_blocks_at_capacity_then_advances_across_headroom() {
 
     for i in 0u64..8 {
         let (a, b) = encode_tagged(i);
-        store.insert(&[&a[..], &b[..]]).await;
+        let mut combined = [0u8; 24];
+        combined[..16].copy_from_slice(&a);
+        combined[16..].copy_from_slice(&b);
+        store.insert(&[&combined[..]], None, None).await;
     }
     assert_eq!(store.size(), 8);
 
@@ -436,7 +527,10 @@ async fn test_uniform_blocks_at_capacity_then_advances_across_headroom() {
     let s = store.clone();
     let blocked = tokio::spawn(async move {
         let (a, b) = encode_tagged(8);
-        s.insert(&[&a[..], &b[..]]).await;
+        let mut combined = [0u8; 24];
+        combined[..16].copy_from_slice(&a);
+        combined[16..].copy_from_slice(&b);
+        s.insert(&[&combined[..]], None, None).await;
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(!blocked.is_finished(), "producer should block at capacity");
@@ -452,14 +546,20 @@ async fn test_uniform_blocks_at_capacity_then_advances_across_headroom() {
 
     // Inserting 10th fills the headroom chunk [8..10).
     let (a9, b9) = encode_tagged(9);
-    store.insert(&[&a9[..], &b9[..]]).await;
+    let mut combined9 = [0u8; 24];
+    combined9[..16].copy_from_slice(&a9);
+    combined9[16..].copy_from_slice(&b9);
+    store.insert(&[&combined9[..]], None, None).await;
     assert_eq!(store.size(), 8);
 
     // 11th insert must block at headroom limit until the next sample() advances write_limit.
     let s2 = store.clone();
     let blocked_headroom = tokio::spawn(async move {
         let (a, b) = encode_tagged(10);
-        s2.insert(&[&a[..], &b[..]]).await;
+        let mut combined = [0u8; 24];
+        combined[..16].copy_from_slice(&a);
+        combined[16..].copy_from_slice(&b);
+        s2.insert(&[&combined[..]], None, None).await;
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(
@@ -499,7 +599,7 @@ async fn test_uniform_multithreaded_stress_wrap_and_shutdown() {
                 let mut combined = [0u8; 24];
                 combined[..16].copy_from_slice(&a);
                 combined[16..].copy_from_slice(&b);
-                s.insert_batch(&[&combined[..]], &[16, 8], None).await;
+                s.insert(&[&combined[..]], None, None).await;
             }
         }));
     }
@@ -580,7 +680,10 @@ async fn test_prioritised_multithreaded_stress_updates_wrap_and_shutdown() {
                 } else {
                     None
                 };
-                s.insert_with_priority(&[&a[..], &b[..]], prio).await;
+                let mut combined = [0u8; 24];
+                combined[..16].copy_from_slice(&a);
+                combined[16..].copy_from_slice(&b);
+                s.insert(&[&combined[..]], Some(&[prio]), None).await;
             }
         }));
     }
